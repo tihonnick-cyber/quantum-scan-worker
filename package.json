@@ -1,6 +1,6 @@
 {
-  "name": "quantum-top50-30sec-no-snapshots",
-  "version": "3.0.0",
+  "name": "quantum-top50-ranked-30sec-fixed",
+  "version": "5.0.0",
   "private": true,
   "main": "worker.js",
   "scripts": {
