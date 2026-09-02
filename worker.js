@@ -1,109 +1,211 @@
+"use strict";
+
 const http = require("http");
 const WebSocket = require("ws");
 
+// ============================================================
+// ENVIRONMENT VARIABLES
+// ============================================================
+
 const API_KEY = process.env.MASSIVE_API_KEY;
+
 const PORT = Number(process.env.PORT || 8080);
 
+// Top gainers universe
 const TOP_GAINERS_LIMIT = Number(process.env.TOP_GAINERS_LIMIT || 50);
+
+// Stock price range
 const PRICE_MIN = Number(process.env.PRICE_MIN || 0);
 const PRICE_MAX = Number(process.env.PRICE_MAX || 10);
 
-const VOLUME_MULTIPLIER = Number(process.env.VOLUME_MULTIPLIER || 3);
-const MIN_TRIGGER_VOLUME = Number(process.env.MIN_TRIGGER_VOLUME || 50000);
-const REQUIRE_HIGHER_CLOSE = process.env.REQUIRE_HIGHER_CLOSE !== "false";
+// YOUR TWO MAIN ADJUSTABLE TRIGGER VARIABLES
+const MIN_TRIGGER_VOLUME = Number(
+  process.env.MIN_TRIGGER_VOLUME || 50000
+);
 
-const SCAN_START_HOUR_PT = Number(process.env.SCAN_START_HOUR_PT || 6);
-const SCAN_END_HOUR_PT = Number(process.env.SCAN_END_HOUR_PT || 13);
-const ALERT_COOLDOWN_SEC = Number(process.env.ALERT_COOLDOWN_SEC || 0);
+const VOLUME_MULTIPLIER = Number(
+  process.env.VOLUME_MULTIPLIER || 3
+);
 
-const RANK_REFRESH_MS = Number(process.env.RANK_REFRESH_MS || 1000);
-const TOP50_LOG_MS = Number(process.env.TOP50_LOG_MS || 15000);
+// Optional bullish filter
+const REQUIRE_HIGHER_CLOSE =
+  process.env.REQUIRE_HIGHER_CLOSE !== "false";
 
-const WS_URL = process.env.MASSIVE_WS_URL || "wss://socket.massive.com/stocks";
-const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
-const TG_CHAT = process.env.TELEGRAM_CHAT_ID || "";
+// Scanner hours Pacific Time
+const SCAN_START_HOUR_PT = Number(
+  process.env.SCAN_START_HOUR_PT || 6
+);
 
-if (!API_KEY) throw new Error("Set MASSIVE_API_KEY in Railway");
+const SCAN_END_HOUR_PT = Number(
+  process.env.SCAN_END_HOUR_PT || 13
+);
 
-// Major U.S. listing exchanges. This blocks OTC while still allowing
-// legitimate U.S.-listed foreign issuers / ADRs when Massive classifies them
-// differently from ordinary common stock.
+// Alert cooldown
+const ALERT_COOLDOWN_SEC = Number(
+  process.env.ALERT_COOLDOWN_SEC || 0
+);
+
+// Recalculate Top 50 once per second
+const RANK_REFRESH_MS = Number(
+  process.env.RANK_REFRESH_MS || 1000
+);
+
+// Print Top 50 list every 15 seconds
+const TOP50_LOG_MS = Number(
+  process.env.TOP50_LOG_MS || 15000
+);
+
+// Massive WebSocket
+const WS_URL =
+  process.env.MASSIVE_WS_URL ||
+  "wss://socket.massive.com/stocks";
+
+// Telegram
+const TELEGRAM_BOT_TOKEN =
+  process.env.TELEGRAM_BOT_TOKEN || "";
+
+const TELEGRAM_CHAT_ID =
+  process.env.TELEGRAM_CHAT_ID || "";
+
+if (!API_KEY) {
+  throw new Error("Missing MASSIVE_API_KEY");
+}
+
+// ============================================================
+// ALLOWED / EXCLUDED STOCK TYPES
+// ============================================================
+
+// Major U.S. exchanges
 const ALLOWED_EXCHANGES = new Set([
-  "XNYS", // NYSE
-  "XNAS", // Nasdaq
-  "ARCX", // NYSE Arca
-  "XASE", // NYSE American
-  "BATS", // Cboe BZX
-  "IEXG", // IEX
+  "XNYS",
+  "XNAS",
+  "ARCX",
+  "XASE",
+  "BATS",
+  "IEXG",
 ]);
 
-// Build this dynamically from Massive ticker-type descriptions.
-// We reject obvious non-stock trading vehicles but do NOT require type=CS.
+// These are populated from Massive's ticker-types endpoint.
 const excludedTypeCodes = new Set();
 
+// ============================================================
+// RUNTIME STATE
+// ============================================================
+
 const eligible = new Set();
-const prevClose = new Map();
-const live = new Map();
+
+const previousClose = new Map();
+
+const liveMarket = new Map();
+
 const top50 = new Set();
+
 const top50Info = new Map();
 
 const currentBars = new Map();
+
 const barHistory = new Map();
+
 const lastAlert = new Map();
 
 let ws = null;
+
+let reconnectTimer = null;
+
 let lastRankAt = 0;
+
 let lastTop50LogAt = 0;
+
 let previousCloseDate = null;
 
-function pt(ts = Date.now()) {
+// ============================================================
+// TIME HELPERS
+// ============================================================
+
+function pacificParts(timestamp = Date.now()) {
   return Object.fromEntries(
     new Intl.DateTimeFormat("en-US", {
       timeZone: "America/Los_Angeles",
       hour12: false,
+
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
+
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
-    }).formatToParts(new Date(ts)).map(x => [x.type, x.value])
+    })
+      .formatToParts(new Date(timestamp))
+      .map(x => [x.type, x.value])
   );
 }
 
-function active(ts = Date.now()) {
-  const h = Number(pt(ts).hour);
-  return h >= SCAN_START_HOUR_PT && h < SCAN_END_HOUR_PT;
+function scannerActive(timestamp = Date.now()) {
+  const hour = Number(
+    pacificParts(timestamp).hour
+  );
+
+  return (
+    hour >= SCAN_START_HOUR_PT &&
+    hour < SCAN_END_HOUR_PT
+  );
 }
 
-function bucket30s(ts) {
-  return Math.floor(ts / 30000) * 30000;
+function bucket30Seconds(timestamp) {
+  return (
+    Math.floor(timestamp / 30000) *
+    30000
+  );
 }
 
-function yyyyMmDdUTC(ms) {
-  return new Date(ms).toISOString().slice(0, 10);
+function dateFromPacificOffset(daysBack = 0) {
+  const now = new Date();
+
+  const parts = pacificParts(
+    now.getTime() -
+      daysBack * 86400000
+  );
+
+  return (
+    `${parts.year}-` +
+    `${parts.month}-` +
+    `${parts.day}`
+  );
 }
+
+// ============================================================
+// HTTP HELPER
+// ============================================================
 
 async function fetchJson(url) {
-  const r = await fetch(url);
-  const body = await r.text();
+  const response = await fetch(url);
 
-  if (!r.ok) {
-    throw new Error(`${r.status} ${body.slice(0, 500)}`);
+  const text = await response.text();
+
+  if (!response.ok) {
+    throw new Error(
+      `${response.status} ${text.slice(0, 500)}`
+    );
   }
 
   try {
-    return JSON.parse(body);
+    return JSON.parse(text);
   } catch {
-    throw new Error(`Invalid JSON: ${body.slice(0, 300)}`);
+    throw new Error(
+      `Invalid JSON response: ${text.slice(0, 300)}`
+    );
   }
 }
 
-function descriptionLooksLikeJunk(description = "") {
-  const d = String(description).toLowerCase();
+// ============================================================
+// FILTER BAD SECURITY TYPES
+// ============================================================
 
-  // We want operating-company equities, including legitimate foreign/ADR listings.
-  // Explicitly reject instruments that commonly pollute raw % gainer rankings.
+function descriptionLooksLikeJunk(description = "") {
+  const d =
+    String(description).toLowerCase();
+
   return (
     d.includes("warrant") ||
     d.includes("right") ||
@@ -124,79 +226,117 @@ function descriptionLooksLikeJunk(description = "") {
 }
 
 async function loadTickerTypeBlacklist() {
-  excludedTypeCodes.clear();
-
   try {
-    const d = await fetchJson(
+    const url =
       `https://api.massive.com/v3/reference/tickers/types` +
-      `?asset_class=stocks&locale=us&apiKey=${encodeURIComponent(API_KEY)}`
-    );
+      `?asset_class=stocks` +
+      `&locale=us` +
+      `&apiKey=${encodeURIComponent(API_KEY)}`;
 
-    const rows = Array.isArray(d?.results)
-      ? d.results
-      : d?.results
-        ? [d.results]
+    const data =
+      await fetchJson(url);
+
+    const results =
+      Array.isArray(data?.results)
+        ? data.results
         : [];
 
-    for (const r of rows) {
-      const code = String(r?.code || "").toUpperCase();
-      const description = String(r?.description || "");
+    for (const item of results) {
+      const code =
+        String(item?.code || "")
+          .toUpperCase();
 
-      if (code && descriptionLooksLikeJunk(description)) {
+      const description =
+        String(item?.description || "");
+
+      if (
+        code &&
+        descriptionLooksLikeJunk(
+          description
+        )
+      ) {
         excludedTypeCodes.add(code);
       }
     }
 
     console.log(
-      `[TYPES] Excluding ${excludedTypeCodes.size} junk instrument types: ` +
-      `${[...excludedTypeCodes].join(",") || "none returned"}`
+      `[TYPES] Excluding ${excludedTypeCodes.size} instrument types`
     );
-  } catch (e) {
-    // Reference classification is a quality filter, not a reason to kill the scanner.
-    console.error("[TYPES] Could not load ticker types:", e.message);
+  } catch (error) {
+    console.error(
+      "[TYPES]",
+      error.message
+    );
   }
 }
 
-function tickerLooksLikeJunkSymbol(ticker) {
-  // Keep normal 1-5 letter tickers such as GPRO, SSM, AEHL, NCRA, LABT, PETZ.
-  // This naturally drops many warrant/unit/right symbols with punctuation/suffixes.
-  return !/^[A-Z]{1,5}$/.test(ticker);
+// ============================================================
+// BUILD ELIGIBLE STOCK UNIVERSE
+// ============================================================
+
+function validTickerSymbol(ticker) {
+  return /^[A-Z]{1,5}$/.test(ticker);
 }
 
-async function loadEligibleListedEquities() {
+async function loadEligibleStocks() {
   eligible.clear();
 
   let url =
     `https://api.massive.com/v3/reference/tickers` +
-    `?market=stocks&active=true&limit=1000&sort=ticker&order=asc` +
+    `?market=stocks` +
+    `&active=true` +
+    `&limit=1000` +
+    `&sort=ticker` +
+    `&order=asc` +
     `&apiKey=${encodeURIComponent(API_KEY)}`;
 
   let pages = 0;
+
   let rejectedType = 0;
   let rejectedExchange = 0;
   let rejectedSymbol = 0;
 
   while (url && pages < 100) {
-    const d = await fetchJson(url);
-    const rows = Array.isArray(d?.results) ? d.results : [];
+    const data =
+      await fetchJson(url);
 
-    for (const r of rows) {
-      const ticker = String(r?.ticker || "").toUpperCase();
-      const type = String(r?.type || "").toUpperCase();
-      const exchange = String(r?.primary_exchange || "").toUpperCase();
+    const results =
+      Array.isArray(data?.results)
+        ? data.results
+        : [];
 
-      if (!ticker || tickerLooksLikeJunkSymbol(ticker)) {
+    for (const stock of results) {
+      const ticker =
+        String(stock?.ticker || "")
+          .toUpperCase();
+
+      const type =
+        String(stock?.type || "")
+          .toUpperCase();
+
+      const exchange =
+        String(
+          stock?.primary_exchange || ""
+        ).toUpperCase();
+
+      if (
+        !ticker ||
+        !validTickerSymbol(ticker)
+      ) {
         rejectedSymbol++;
         continue;
       }
 
-      if (excludedTypeCodes.has(type)) {
+      if (
+        excludedTypeCodes.has(type)
+      ) {
         rejectedType++;
         continue;
       }
 
-      // Require an actual major U.S. primary listing. No OTC.
-      if (!ALLOWED_EXCHANGES.has(exchange)) {
+      if (
+        !ALLOWED_EXCHANGES.has(exchange)
+      ) {
         rejectedExchange++;
         continue;
       }
@@ -204,386 +344,1042 @@ async function loadEligibleListedEquities() {
       eligible.add(ticker);
     }
 
-    const next = d?.next_url;
+    const next =
+      data?.next_url;
+
     if (!next) break;
 
     url = next.includes("apiKey=")
       ? next
-      : `${next}${next.includes("?") ? "&" : "?"}apiKey=${encodeURIComponent(API_KEY)}`;
+      : `${next}${
+          next.includes("?") ? "&" : "?"
+        }apiKey=${encodeURIComponent(
+          API_KEY
+        )}`;
 
     pages++;
   }
 
   console.log(
     `[UNIVERSE] eligible=${eligible.size} ` +
-    `rejectedType=${rejectedType} rejectedExchange=${rejectedExchange} ` +
+    `rejectedType=${rejectedType} ` +
+    `rejectedExchange=${rejectedExchange} ` +
     `rejectedSymbol=${rejectedSymbol}`
   );
 }
 
-// CRITICAL FIX:
-// adjusted=false keeps yesterday's close on the same raw price basis as today's
-// live WebSocket price. This avoids fake huge gainers caused by split-adjusted
-// historical closes being compared with unadjusted real-time prices.
-async function loadPreviousCloses() {
-  prevClose.clear();
-  const now = Date.now();
+// ============================================================
+// LOAD TRUE PREVIOUS TRADING-DAY CLOSE
+// ============================================================
 
-  for (let daysBack = 1; daysBack <= 10; daysBack++) {
-    const date = yyyyMmDdUTC(now - daysBack * 86400000);
+// Important:
+// This never uses today's trading date.
+//
+// We start with "yesterday Pacific time"
+// and work backward until Massive returns
+// a real trading session.
+//
+// adjusted=false is intentional.
+// We are comparing raw prior close
+// against raw live prices.
+
+async function loadPreviousCloses() {
+  previousClose.clear();
+
+  for (
+    let daysBack = 1;
+    daysBack <= 10;
+    daysBack++
+  ) {
+    const date =
+      dateFromPacificOffset(daysBack);
 
     try {
-      const d = await fetchJson(
+      const url =
         `https://api.massive.com/v2/aggs/grouped/locale/us/market/stocks/${date}` +
-        `?adjusted=false&include_otc=false&apiKey=${encodeURIComponent(API_KEY)}`
-      );
+        `?adjusted=false` +
+        `&include_otc=false` +
+        `&apiKey=${encodeURIComponent(API_KEY)}`;
 
-      const rows = Array.isArray(d?.results) ? d.results : [];
-      if (rows.length < 100) continue;
+      const data =
+        await fetchJson(url);
 
-      for (const r of rows) {
-        const ticker = String(r?.T || "").toUpperCase();
-        const close = Number(r?.c || 0);
+      const results =
+        Array.isArray(data?.results)
+          ? data.results
+          : [];
 
-        if (eligible.has(ticker) && close > 0) {
-          prevClose.set(ticker, close);
+      if (results.length < 100) {
+        continue;
+      }
+
+      for (const row of results) {
+        const ticker =
+          String(row?.T || "")
+            .toUpperCase();
+
+        const close =
+          Number(row?.c || 0);
+
+        if (
+          eligible.has(ticker) &&
+          close > 0
+        ) {
+          previousClose.set(
+            ticker,
+            close
+          );
         }
       }
 
-      if (prevClose.size > 100) {
-        previousCloseDate = date;
+      if (
+        previousClose.size > 100
+      ) {
+        previousCloseDate =
+          date;
+
         console.log(
-          `[PREVCLOSE] Loaded ${prevClose.size} UNADJUSTED closes from ${date}`
+          `[PREVCLOSE] Loaded ${previousClose.size} UNADJUSTED closes from ${date}`
         );
+
         return;
       }
-    } catch (e) {
-      console.error(`[PREVCLOSE] ${date}: ${e.message}`);
+    } catch (error) {
+      console.error(
+        `[PREVCLOSE] ${date}`,
+        error.message
+      );
     }
   }
 
-  throw new Error("Could not load previous trading-day closes.");
+  throw new Error(
+    "Could not load previous trading-day closes"
+  );
 }
+
+// ============================================================
+// BUILD LIVE TOP 50
+// ============================================================
 
 function rebuildTop50() {
   const ranked = [];
 
-  for (const [ticker, x] of live) {
-    if (!eligible.has(ticker)) continue;
+  for (
+    const [ticker, live]
+    of liveMarket
+  ) {
+    if (
+      !eligible.has(ticker)
+    ) {
+      continue;
+    }
 
-    const prev = prevClose.get(ticker);
-    if (!(prev > 0)) continue;
+    const prev =
+      previousClose.get(ticker);
 
-    const price = Number(x.price || 0);
-    if (!(price >= PRICE_MIN && price <= PRICE_MAX)) continue;
+    if (!(prev > 0)) {
+      continue;
+    }
 
-    const pct = ((price - prev) / prev) * 100;
-    if (!Number.isFinite(pct) || pct <= 0) continue;
+    const price =
+      Number(live.price || 0);
+
+    if (
+      price < PRICE_MIN ||
+      price > PRICE_MAX
+    ) {
+      continue;
+    }
+
+    const percent =
+      ((price - prev) / prev) *
+      100;
+
+    if (
+      !Number.isFinite(percent) ||
+      percent <= 0
+    ) {
+      continue;
+    }
 
     ranked.push({
       ticker,
       price,
-      pct,
-      dayVolume: Number(x.dayVolume || 0),
-      updatedAt: x.updatedAt,
+      pct: percent,
+
+      dayVolume:
+        Number(
+          live.dayVolume || 0
+        ),
+
+      updatedAt:
+        live.updatedAt,
     });
   }
 
-  ranked.sort((a, b) => {
-    if (b.pct !== a.pct) return b.pct - a.pct;
-    return b.dayVolume - a.dayVolume;
-  });
+  ranked.sort(
+    (a, b) => {
 
-  const leaders = ranked.slice(0, TOP_GAINERS_LIMIT);
+      if (b.pct !== a.pct) {
+        return b.pct - a.pct;
+      }
 
-  top50.clear();
-  top50Info.clear();
-
-  leaders.forEach((x, i) => {
-    top50.add(x.ticker);
-    top50Info.set(x.ticker, {
-      ...x,
-      rank: i + 1,
-    });
-  });
-
-  lastRankAt = Date.now();
-
-  if (Date.now() - lastTop50LogAt >= TOP50_LOG_MS) {
-    lastTop50LogAt = Date.now();
-
-    console.log(
-      `[TOP50] count=${leaders.length} eligibleLive=${ranked.length} | ` +
-      leaders.map((x, i) =>
-        `#${i + 1} ${x.ticker} +${x.pct.toFixed(1)}% V=${Math.round(x.dayVolume)}`
-      ).join(" | ")
-    );
-  }
-}
-
-function rememberCompletedBar(sym, bar) {
-  const arr = barHistory.get(sym) || [];
-  arr.push(bar);
-  if (arr.length > 3) arr.shift();
-  barHistory.set(sym, arr);
-}
-
-function getPreviousCompletedBar(sym, barStart) {
-  const arr = barHistory.get(sym) || [];
-  return [...arr].reverse().find(b => b.start === barStart - 30000) || null;
-}
-
-function onSecondAggregate(m) {
-  const sym = String(m?.sym || "").toUpperCase();
-  const ts = Number(m?.s || Date.now());
-  const price = Number(m?.c || 0);
-
-  if (!sym || !eligible.has(sym) || !(price > 0)) return;
-
-  live.set(sym, {
-    price,
-    dayVolume: Number(m?.av || 0),
-    updatedAt: ts,
-  });
-
-  if (Date.now() - lastRankAt >= RANK_REFRESH_MS) {
-    rebuildTop50();
-  }
-
-  // Build 30-second candles BEFORE a stock enters Top 50.
-  // That way a fast-rising stock already has a previous 30-second baseline
-  // the moment it becomes a Top-50 gainer.
-  if (!active(ts)) return;
-  if (!(price >= PRICE_MIN && price <= PRICE_MAX)) return;
-
-  const start = bucket30s(ts);
-  let bar = currentBars.get(sym);
-
-  if (!bar || bar.start !== start) {
-    if (bar) {
-      const prior = getPreviousCompletedBar(sym, bar.start);
-      rememberCompletedBar(sym, bar);
-
-      evaluateCompletedBar(sym, bar, prior).catch(e =>
-        console.error(`[EVAL][${sym}]`, e.message)
+      return (
+        b.dayVolume -
+        a.dayVolume
       );
     }
+  );
 
-    currentBars.set(sym, {
-      start,
-      open: Number(m?.o || price),
-      high: Number(m?.h || price),
-      low: Number(m?.l || price),
-      close: price,
-      volume: Number(m?.v || 0),
-    });
-
-    return;
-  }
-
-  bar.high = Math.max(bar.high, Number(m?.h || price));
-  bar.low = Math.min(bar.low, Number(m?.l || price));
-  bar.close = price;
-  bar.volume += Number(m?.v || 0);
-}
-
-async function evaluateCompletedBar(sym, bar, prior) {
-  if (!prior) return;
-
-  const info = top50Info.get(sym);
-  const isTop50 = top50.has(sym);
-
-  const green = bar.close > bar.open;
-  const higherClose = bar.close > prior.close;
-  const ratio = prior.volume > 0 ? bar.volume / prior.volume : 0;
-  const enoughVolume = bar.volume >= MIN_TRIGGER_VOLUME;
-
-  // IMPORTANT:
-  // Every completed candle for EVERY current Top-50 name gets logged.
-  // This lets you confirm a big mover was scanned even when it failed a trigger rule.
-  if (isTop50) {
-    console.log(
-      `[SCAN50] #${info?.rank || "?"} ${sym} ` +
-      `day=+${Number(info?.pct || 0).toFixed(2)}% ` +
-      `V=${Math.round(bar.volume)} prevV=${Math.round(prior.volume)} ` +
-      `x=${ratio.toFixed(2)} green=${green} ` +
-      `higherClose=${higherClose} minVol=${enoughVolume}`
+  const leaders =
+    ranked.slice(
+      0,
+      TOP_GAINERS_LIMIT
     );
-  }
 
-  if (!isTop50) return;
-  if (!green) return;
-  if (REQUIRE_HIGHER_CLOSE && !higherClose) return;
-  if (!enoughVolume) return;
-  if (prior.volume <= 0) return;
-  if (ratio < VOLUME_MULTIPLIER) return;
+  top50.clear();
 
-  const now = Date.now();
-  const last = lastAlert.get(sym) || 0;
+  top50Info.clear();
+
+  leaders.forEach(
+    (stock, index) => {
+
+      const info = {
+        ...stock,
+        rank:
+          index + 1,
+      };
+
+      top50.add(
+        stock.ticker
+      );
+
+      top50Info.set(
+        stock.ticker,
+        info
+      );
+    }
+  );
+
+  lastRankAt =
+    Date.now();
 
   if (
-    ALERT_COOLDOWN_SEC > 0 &&
-    now - last < ALERT_COOLDOWN_SEC * 1000
+    Date.now() -
+      lastTop50LogAt >=
+    TOP50_LOG_MS
+  ) {
+    lastTop50LogAt =
+      Date.now();
+
+    console.log(
+      `[TOP50] count=${leaders.length} | ` +
+      leaders
+        .map(
+          x =>
+            `#${x.rank || ""}${x.ticker} +${x.pct.toFixed(1)}%`
+        )
+        .join(" | ")
+    );
+  }
+}
+
+// ============================================================
+// 30-SECOND BAR HISTORY
+// ============================================================
+
+function rememberCompletedBar(
+  ticker,
+  bar
+) {
+  const history =
+    barHistory.get(ticker) || [];
+
+  history.push(bar);
+
+  if (
+    history.length > 4
+  ) {
+    history.shift();
+  }
+
+  barHistory.set(
+    ticker,
+    history
+  );
+}
+
+function getPreviousCompletedBar(
+  ticker,
+  currentStart
+) {
+  const history =
+    barHistory.get(ticker) || [];
+
+  return (
+    [...history]
+      .reverse()
+      .find(
+        bar =>
+          bar.start ===
+          currentStart - 30000
+      ) || null
+  );
+}
+
+// ============================================================
+// PROCESS MASSIVE PER-SECOND AGGREGATES
+// ============================================================
+
+function onSecondAggregate(message) {
+  const ticker =
+    String(message?.sym || "")
+      .toUpperCase();
+
+  const timestamp =
+    Number(
+      message?.s ||
+      Date.now()
+    );
+
+  const price =
+    Number(
+      message?.c || 0
+    );
+
+  if (
+    !ticker ||
+    !eligible.has(ticker) ||
+    !(price > 0)
   ) {
     return;
   }
 
-  lastAlert.set(sym, now);
+  // Update live market price
+  liveMarket.set(
+    ticker,
+    {
+      price,
 
-  const q = pt(bar.start);
+      dayVolume:
+        Number(
+          message?.av || 0
+        ),
 
-  const text =
-`🚨 TOP-50 30-SEC VOLUME SPIKE
-${sym} | Rank #${info?.rank || "?"}
-Price: $${bar.close.toFixed(2)}
-Day: +${Number(info?.pct || 0).toFixed(2)}%
-30s Volume: ${Math.round(bar.volume).toLocaleString()}
-Previous 30s: ${Math.round(prior.volume).toLocaleString()}
-Spike: ${ratio.toFixed(2)}x
-GREEN: YES
-Higher close: ${higherClose ? "YES" : "NO"}
-${q.hour}:${q.minute}:${q.second} PT`;
+      updatedAt:
+        timestamp,
+    }
+  );
 
-  console.log("[ALERT]", text.replace(/\n/g, " | "));
+  // Rebuild Top 50 periodically
+  if (
+    Date.now() -
+      lastRankAt >=
+    RANK_REFRESH_MS
+  ) {
+    rebuildTop50();
+  }
 
-  if (TG_TOKEN && TG_CHAT) {
-    const r = await fetch(
-      `https://api.telegram.org/bot${TG_TOKEN}/sendMessage`,
+  // Outside scan hours:
+  // still track live prices
+  // but do not build trigger bars.
+  if (
+    !scannerActive(timestamp)
+  ) {
+    return;
+  }
+
+  // Keep only stocks inside price range
+  if (
+    price < PRICE_MIN ||
+    price > PRICE_MAX
+  ) {
+    return;
+  }
+
+  const start =
+    bucket30Seconds(
+      timestamp
+    );
+
+  let bar =
+    currentBars.get(
+      ticker
+    );
+
+  // New 30-second candle
+  if (
+    !bar ||
+    bar.start !== start
+  ) {
+    if (bar) {
+      const previous =
+        getPreviousCompletedBar(
+          ticker,
+          bar.start
+        );
+
+      rememberCompletedBar(
+        ticker,
+        bar
+      );
+
+      evaluateCompletedBar(
+        ticker,
+        bar,
+        previous
+      ).catch(error => {
+        console.error(
+          `[EVAL][${ticker}]`,
+          error.message
+        );
+      });
+    }
+
+    currentBars.set(
+      ticker,
       {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          chat_id: TG_CHAT,
-          text,
-        }),
+        start,
+
+        open:
+          Number(
+            message?.o ||
+            price
+          ),
+
+        high:
+          Number(
+            message?.h ||
+            price
+          ),
+
+        low:
+          Number(
+            message?.l ||
+            price
+          ),
+
+        close:
+          price,
+
+        volume:
+          Number(
+            message?.v || 0
+          ),
       }
     );
 
-    if (!r.ok) {
+    return;
+  }
+
+  // Update current 30-second bar
+  bar.high =
+    Math.max(
+      bar.high,
+      Number(
+        message?.h ||
+        price
+      )
+    );
+
+  bar.low =
+    Math.min(
+      bar.low,
+      Number(
+        message?.l ||
+        price
+      )
+    );
+
+  bar.close =
+    price;
+
+  bar.volume +=
+    Number(
+      message?.v || 0
+    );
+}
+
+// ============================================================
+// ALERT LOGIC
+// ============================================================
+
+async function evaluateCompletedBar(
+  ticker,
+  bar,
+  previous
+) {
+  if (!previous) {
+    return;
+  }
+
+  const info =
+    top50Info.get(ticker);
+
+  const isTop50 =
+    top50.has(ticker);
+
+  const green =
+    bar.close >
+    bar.open;
+
+  const higherClose =
+    bar.close >
+    previous.close;
+
+  const ratio =
+    previous.volume > 0
+      ? bar.volume /
+        previous.volume
+      : 0;
+
+  const enoughVolume =
+    bar.volume >=
+    MIN_TRIGGER_VOLUME;
+
+  // Log EVERY Top-50 completed candle.
+  //
+  // This tells you whether a stock was scanned
+  // even when it did not alert.
+  if (isTop50) {
+    console.log(
+      `[SCAN50] ` +
+      `#${info?.rank || "?"} ` +
+      `${ticker} ` +
+      `day=+${Number(
+        info?.pct || 0
+      ).toFixed(2)}% ` +
+      `V=${Math.round(
+        bar.volume
+      )} ` +
+      `prevV=${Math.round(
+        previous.volume
+      )} ` +
+      `x=${ratio.toFixed(
+        2
+      )} ` +
+      `green=${green} ` +
+      `higherClose=${higherClose} ` +
+      `minVolPass=${enoughVolume}`
+    );
+  }
+
+  // ========================================================
+  // EXACT ALERT RULES
+  // ========================================================
+
+  // Must be current Top 50
+  if (!isTop50) {
+    return;
+  }
+
+  // Current candle must be green
+  if (!green) {
+    return;
+  }
+
+  // Optional:
+  // current close > previous 30-sec close
+  if (
+    REQUIRE_HIGHER_CLOSE &&
+    !higherClose
+  ) {
+    return;
+  }
+
+  // YOUR MINIMUM VOLUME VARIABLE
+  if (
+    bar.volume <
+    MIN_TRIGGER_VOLUME
+  ) {
+    return;
+  }
+
+  if (
+    previous.volume <= 0
+  ) {
+    return;
+  }
+
+  // YOUR MULTIPLIER VARIABLE
+  if (
+    ratio <
+    VOLUME_MULTIPLIER
+  ) {
+    return;
+  }
+
+  // ========================================================
+  // COOLDOWN
+  // ========================================================
+
+  const now =
+    Date.now();
+
+  const last =
+    lastAlert.get(ticker) ||
+    0;
+
+  if (
+    ALERT_COOLDOWN_SEC >
+      0 &&
+    now - last <
+      ALERT_COOLDOWN_SEC *
+        1000
+  ) {
+    return;
+  }
+
+  lastAlert.set(
+    ticker,
+    now
+  );
+
+  // ========================================================
+  // TELEGRAM MESSAGE
+  // ========================================================
+
+  const time =
+    pacificParts(
+      bar.start
+    );
+
+  const text =
+`🚨 TOP-50 30-SEC VOLUME SPIKE
+
+${ticker} | Rank #${info?.rank || "?"}
+
+Price: $${bar.close.toFixed(2)}
+
+Day: +${Number(info?.pct || 0).toFixed(2)}%
+
+30s Volume:
+${Math.round(bar.volume).toLocaleString()}
+
+Previous 30s:
+${Math.round(previous.volume).toLocaleString()}
+
+Spike:
+${ratio.toFixed(2)}x
+
+GREEN candle
+
+Higher close:
+${higherClose ? "YES" : "NO"}
+
+${time.hour}:${time.minute}:${time.second} PT`;
+
+  console.log(
+    "[ALERT]",
+    text.replace(
+      /\n/g,
+      " | "
+    )
+  );
+
+  if (
+    TELEGRAM_BOT_TOKEN &&
+    TELEGRAM_CHAT_ID
+  ) {
+    try {
+      const response =
+        await fetch(
+          `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+          {
+            method:
+              "POST",
+
+            headers: {
+              "content-type":
+                "application/json",
+            },
+
+            body:
+              JSON.stringify({
+                chat_id:
+                  TELEGRAM_CHAT_ID,
+
+                text,
+              }),
+          }
+        );
+
+      if (!response.ok) {
+        console.error(
+          "[TELEGRAM]",
+          response.status,
+          (
+            await response.text()
+          ).slice(
+            0,
+            300
+          )
+        );
+      }
+    } catch (error) {
       console.error(
         "[TELEGRAM]",
-        r.status,
-        (await r.text()).slice(0, 300)
+        error.message
       );
     }
   }
 }
 
-function connectWebSocket() {
-  ws = new WebSocket(WS_URL);
+// ============================================================
+// WEBSOCKET
+// ============================================================
 
-  ws.on("open", () => {
-    ws.send(JSON.stringify({
-      action: "auth",
-      params: API_KEY,
-    }));
-  });
-
-  ws.on("message", raw => {
-    let messages;
-
-    try {
-      messages = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
-
-    if (!Array.isArray(messages)) messages = [messages];
-
-    for (const m of messages) {
-      if (m.ev === "status") {
-        console.log("[WS]", m.status, m.message || "");
-
-        if (m.status === "auth_success") {
-          ws.send(JSON.stringify({
-            action: "subscribe",
-            params: "A.*",
-          }));
-
-          console.log("[WS] subscribing to A.*");
-        }
-      } else if (m.ev === "A") {
-        onSecondAggregate(m);
-      }
-    }
-  });
-
-  ws.on("error", e => {
-    console.error("[WS]", e.message);
-  });
-
-  ws.on("close", () => {
-    console.log("[WS] closed; reconnecting in 3 seconds");
-    setTimeout(connectWebSocket, 3000);
-  });
-}
-
-http.createServer((req, res) => {
-  res.setHeader("content-type", "application/json");
-
-  if (req.url === "/health") {
-    const leaders = [...top50Info.values()]
-      .sort((a, b) => a.rank - b.rank)
-      .map(x => ({
-        rank: x.rank,
-        ticker: x.ticker,
-        price: Number(x.price.toFixed(4)),
-        pct: Number(x.pct.toFixed(2)),
-        dayVolume: Math.round(x.dayVolume),
-      }));
-
-    res.end(JSON.stringify({
-      ok: true,
-      scanner: "TOP50_RANKED_30SEC_FIXED",
-      previousCloseDate,
-      previousCloseAdjusted: false,
-      eligibleListedEquities: eligible.size,
-      excludedTypeCodes: [...excludedTypeCodes],
-      previousCloseTickers: prevClose.size,
-      liveEligibleTickers: live.size,
-      top50Count: top50.size,
-      top50: leaders,
-      websocket:
-        ws?.readyState === WebSocket.OPEN ? "open" : "closed",
-      config: {
-        TOP_GAINERS_LIMIT,
-        PRICE_MIN,
-        PRICE_MAX,
-        VOLUME_MULTIPLIER,
-        MIN_TRIGGER_VOLUME,
-        REQUIRE_HIGHER_CLOSE,
-        SCAN_START_HOUR_PT,
-        SCAN_END_HOUR_PT,
-        ALERT_COOLDOWN_SEC,
-        RANK_REFRESH_MS,
-      }
-    }));
-
+function scheduleReconnect() {
+  if (reconnectTimer) {
     return;
   }
 
-  res.statusCode = 404;
-  res.end(JSON.stringify({ error: "not found" }));
-}).listen(PORT, "0.0.0.0", () => {
-  console.log(`[HTTP] ${PORT}`);
-});
+  reconnectTimer =
+    setTimeout(() => {
+      reconnectTimer =
+        null;
+
+      connectWebSocket();
+    }, 5000);
+}
+
+function connectWebSocket() {
+  // Prevent accidental duplicate sockets
+  if (
+    ws &&
+    (
+      ws.readyState ===
+        WebSocket.OPEN ||
+      ws.readyState ===
+        WebSocket.CONNECTING
+    )
+  ) {
+    return;
+  }
+
+  console.log(
+    "[WS] connecting"
+  );
+
+  ws =
+    new WebSocket(
+      WS_URL
+    );
+
+  ws.on(
+    "open",
+    () => {
+      console.log(
+        "[WS] connected"
+      );
+
+      ws.send(
+        JSON.stringify({
+          action:
+            "auth",
+
+          params:
+            API_KEY,
+        })
+      );
+    }
+  );
+
+  ws.on(
+    "message",
+    raw => {
+      let messages;
+
+      try {
+        messages =
+          JSON.parse(
+            raw.toString()
+          );
+      } catch {
+        return;
+      }
+
+      if (
+        !Array.isArray(
+          messages
+        )
+      ) {
+        messages =
+          [messages];
+      }
+
+      for (
+        const message
+        of messages
+      ) {
+        if (
+          message.ev ===
+          "status"
+        ) {
+          console.log(
+            "[WS]",
+            message.status,
+            message.message ||
+              ""
+          );
+
+          if (
+            message.status ===
+            "auth_success"
+          ) {
+            ws.send(
+              JSON.stringify({
+                action:
+                  "subscribe",
+
+                params:
+                  "A.*",
+              })
+            );
+
+            console.log(
+              "[WS] subscribing to A.*"
+            );
+          }
+        }
+
+        else if (
+          message.ev ===
+          "A"
+        ) {
+          onSecondAggregate(
+            message
+          );
+        }
+      }
+    }
+  );
+
+  ws.on(
+    "error",
+    error => {
+      console.error(
+        "[WS] error",
+        error.message
+      );
+    }
+  );
+
+  ws.on(
+    "close",
+    () => {
+      console.log(
+        "[WS] closed"
+      );
+
+      ws = null;
+
+      scheduleReconnect();
+    }
+  );
+}
+
+// ============================================================
+// HTTP HEALTH ENDPOINT
+// ============================================================
+
+http
+  .createServer(
+    (req, res) => {
+      res.setHeader(
+        "content-type",
+        "application/json"
+      );
+
+      if (
+        req.url ===
+        "/health"
+      ) {
+        const leaders =
+          [
+            ...top50Info.values()
+          ]
+            .sort(
+              (a, b) =>
+                a.rank -
+                b.rank
+            )
+            .map(
+              x => ({
+                rank:
+                  x.rank,
+
+                ticker:
+                  x.ticker,
+
+                price:
+                  Number(
+                    x.price.toFixed(
+                      4
+                    )
+                  ),
+
+                pct:
+                  Number(
+                    x.pct.toFixed(
+                      2
+                    )
+                  ),
+
+                dayVolume:
+                  Math.round(
+                    x.dayVolume
+                  ),
+              })
+            );
+
+        res.end(
+          JSON.stringify(
+            {
+              ok: true,
+
+              scanner:
+                "TOP50_30SEC_SIMPLE",
+
+              previousCloseDate,
+
+              websocket:
+                ws?.readyState ===
+                WebSocket.OPEN
+                  ? "open"
+                  : "closed",
+
+              eligibleStocks:
+                eligible.size,
+
+              previousCloseTickers:
+                previousClose.size,
+
+              liveStocksSeen:
+                liveMarket.size,
+
+              top50Count:
+                top50.size,
+
+              config: {
+                TOP_GAINERS_LIMIT,
+
+                PRICE_MIN,
+
+                PRICE_MAX,
+
+                MIN_TRIGGER_VOLUME,
+
+                VOLUME_MULTIPLIER,
+
+                REQUIRE_HIGHER_CLOSE,
+
+                SCAN_START_HOUR_PT,
+
+                SCAN_END_HOUR_PT,
+
+                ALERT_COOLDOWN_SEC,
+
+                RANK_REFRESH_MS,
+              },
+
+              top50:
+                leaders,
+            },
+            null,
+            2
+          )
+        );
+
+        return;
+      }
+
+      res.statusCode =
+        404;
+
+      res.end(
+        JSON.stringify({
+          error:
+            "not found",
+        })
+      );
+    }
+  )
+  .listen(
+    PORT,
+    "0.0.0.0",
+    () => {
+      console.log(
+        `[HTTP] ${PORT}`
+      );
+    }
+  );
+
+// ============================================================
+// START
+// ============================================================
 
 async function start() {
-  console.log("TOP-50 RANKED / 30-SECOND SCANNER — FIXED");
   console.log(
-    `Rules: top ${TOP_GAINERS_LIMIT}, price ${PRICE_MIN}-${PRICE_MAX}, ` +
-    `30s volume >= ${MIN_TRIGGER_VOLUME}, spike >= ${VOLUME_MULTIPLIER}x, ` +
-    `green=true, higherClose=${REQUIRE_HIGHER_CLOSE}, ` +
-    `${SCAN_START_HOUR_PT}:00-${SCAN_END_HOUR_PT}:00 PT`
+    "=========================================="
+  );
+
+  console.log(
+    "TOP-50 / 30-SECOND VOLUME SCANNER"
+  );
+
+  console.log(
+    "=========================================="
+  );
+
+  console.log(
+    `Top gainers: ${TOP_GAINERS_LIMIT}`
+  );
+
+  console.log(
+    `Price: $${PRICE_MIN} - $${PRICE_MAX}`
+  );
+
+  console.log(
+    `Minimum 30s volume: ${MIN_TRIGGER_VOLUME.toLocaleString()}`
+  );
+
+  console.log(
+    `Volume multiplier: ${VOLUME_MULTIPLIER}x`
+  );
+
+  console.log(
+    `Require green candle: true`
+  );
+
+  console.log(
+    `Require higher close: ${REQUIRE_HIGHER_CLOSE}`
+  );
+
+  console.log(
+    `Hours: ${SCAN_START_HOUR_PT}:00 - ${SCAN_END_HOUR_PT}:00 PT`
+  );
+
+  console.log(
+    "=========================================="
   );
 
   await loadTickerTypeBlacklist();
-  await loadEligibleListedEquities();
+
+  await loadEligibleStocks();
+
   await loadPreviousCloses();
+
   connectWebSocket();
 }
 
-start().catch(e => {
-  console.error("[FATAL]", e.message);
-  process.exit(1);
-});
+start().catch(
+  error => {
+    console.error(
+      "[FATAL]",
+      error.message
+    );
+
+    process.exit(1);
+  }
+);
