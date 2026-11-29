@@ -7,171 +7,314 @@ const WebSocket = require("ws");
 // ENVIRONMENT VARIABLES
 // ============================================================
 
-const API_KEY = process.env.MASSIVE_API_KEY;
+const env = process.env;
 
-const PORT = Number(process.env.PORT || 8080);
+const API_KEY =
+  env.MASSIVE_API_KEY || env.POLYGON_API_KEY;
 
-// Top gainers universe
-const TOP_GAINERS_LIMIT = Number(process.env.TOP_GAINERS_LIMIT || 50);
+const PORT = Number(env.PORT || 8080);
 
-// Stock price range
-const PRICE_MIN = Number(process.env.PRICE_MIN || 0);
-const PRICE_MAX = Number(process.env.PRICE_MAX || 10);
+const TOP_GAINERS_LIMIT = Number(
+  env.TOP_GAINERS_LIMIT || 50
+);
 
-// YOUR TWO MAIN ADJUSTABLE TRIGGER VARIABLES
+const PRICE_MIN = Number(env.PRICE_MIN || 0);
+const PRICE_MAX = Number(env.PRICE_MAX || 10);
+
+// EXISTING VOLUME SCANNER
+
 const MIN_TRIGGER_VOLUME = Number(
-  process.env.MIN_TRIGGER_VOLUME || 50000
+  env.MIN_TRIGGER_VOLUME || 50000
 );
 
 const VOLUME_MULTIPLIER = Number(
-  process.env.VOLUME_MULTIPLIER || 3
+  env.VOLUME_MULTIPLIER || 3
 );
 
-// Optional bullish filter
 const REQUIRE_HIGHER_CLOSE =
-  process.env.REQUIRE_HIGHER_CLOSE !== "false";
+  env.REQUIRE_HIGHER_CLOSE !== "false";
 
-// Scanner hours Pacific Time
 const SCAN_START_HOUR_PT = Number(
-  process.env.SCAN_START_HOUR_PT || 6
+  env.SCAN_START_HOUR_PT || 6
 );
 
 const SCAN_END_HOUR_PT = Number(
-  process.env.SCAN_END_HOUR_PT || 13
+  env.SCAN_END_HOUR_PT || 13
 );
 
-// Alert cooldown
 const ALERT_COOLDOWN_SEC = Number(
-  process.env.ALERT_COOLDOWN_SEC || 0
+  env.ALERT_COOLDOWN_SEC || 0
 );
 
-// Recalculate Top 50 once per second
 const RANK_REFRESH_MS = Number(
-  process.env.RANK_REFRESH_MS || 1000
+  env.RANK_REFRESH_MS || 1000
 );
 
-// Print Top 50 list every 15 seconds
 const TOP50_LOG_MS = Number(
-  process.env.TOP50_LOG_MS || 15000
+  env.TOP50_LOG_MS || 15000
 );
 
-// Massive WebSocket
+// NEW STOCHASTIC SCANNER
+
+const STOCH_ENABLED =
+  env.STOCH_ENABLED !== "false";
+
+const STOCH_TIMEFRAME_SEC = Number(
+  env.STOCH_TIMEFRAME_SEC || 60
+);
+
+const STOCH_K_LENGTH = Number(
+  env.STOCH_K_LENGTH || 14
+);
+
+const STOCH_K_SMOOTH = Number(
+  env.STOCH_K_SMOOTH || 3
+);
+
+const STOCH_D_LENGTH = Number(
+  env.STOCH_D_LENGTH || 3
+);
+
+const STOCH_OVERSOLD = Number(
+  env.STOCH_OVERSOLD || 20
+);
+
+const STOCH_MIN_CURL = Number(
+  env.STOCH_MIN_CURL || 2
+);
+
+const STOCH_REQUIRE_CROSSOVER =
+  env.STOCH_REQUIRE_CROSSOVER === "true";
+
+const STOCH_REQUIRE_ABOVE_VWAP =
+  env.STOCH_REQUIRE_ABOVE_VWAP !== "false";
+
+const STOCH_REQUIRE_GREEN =
+  env.STOCH_REQUIRE_GREEN !== "false";
+
+const STOCH_REQUIRE_VOLUME_SPIKE =
+  env.STOCH_REQUIRE_VOLUME_SPIKE === "true";
+
+const STOCH_MIN_VOLUME = Number(
+  env.STOCH_MIN_VOLUME || 0
+);
+
+const STOCH_START_HOUR_PT = Number(
+  env.STOCH_START_HOUR_PT || 6.75
+);
+
+const STOCH_END_HOUR_PT = Number(
+  env.STOCH_END_HOUR_PT || 9
+);
+
+const STOCH_COOLDOWN_SEC = Number(
+  env.STOCH_COOLDOWN_SEC || 180
+);
+
+const COMBINED_WINDOW_SEC = Number(
+  env.COMBINED_WINDOW_SEC || 90
+);
+
+const COMBINED_ALERT_ENABLED =
+  env.COMBINED_ALERT_ENABLED !== "false";
+
+const STOCH_LOG =
+  env.STOCH_LOG === "true";
+
+const BAR_GRACE_MS = Number(
+  env.BAR_GRACE_MS || 1500
+);
+
 const WS_URL =
-  process.env.MASSIVE_WS_URL ||
+  env.MASSIVE_WS_URL ||
   "wss://socket.massive.com/stocks";
 
-// Telegram
 const TELEGRAM_BOT_TOKEN =
-  process.env.TELEGRAM_BOT_TOKEN || "";
+  env.TELEGRAM_BOT_TOKEN || "";
 
 const TELEGRAM_CHAT_ID =
-  process.env.TELEGRAM_CHAT_ID || "";
+  env.TELEGRAM_CHAT_ID || "";
 
 if (!API_KEY) {
   throw new Error("Missing MASSIVE_API_KEY");
 }
 
+for (const n of [
+  STOCH_TIMEFRAME_SEC,
+  STOCH_K_LENGTH,
+  STOCH_K_SMOOTH,
+  STOCH_D_LENGTH
+]) {
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error("Invalid stochastic settings");
+  }
+}
+
+const STOCH_MS = STOCH_TIMEFRAME_SEC * 1000;
+
+const STOCH_HISTORY_LIMIT = Math.max(
+  60,
+  STOCH_K_LENGTH +
+  STOCH_K_SMOOTH +
+  STOCH_D_LENGTH + 10
+);
+
 // ============================================================
-// ALLOWED / EXCLUDED STOCK TYPES
+// STOCK FILTERS
 // ============================================================
 
-// Major U.S. exchanges
 const ALLOWED_EXCHANGES = new Set([
   "XNYS",
   "XNAS",
   "ARCX",
   "XASE",
   "BATS",
-  "IEXG",
+  "IEXG"
 ]);
 
-// These are populated from Massive's ticker-types endpoint.
-const excludedTypeCodes = new Set();
+const excludedTypeCodes = new Set([
+  "PFD", "WARRANT", "RIGHT",
+  "ETF", "ETN", "ADRP",
+  "ADRW", "ADRR", "BASKET",
+  "UNIT", "ETS"
+]);
 
 // ============================================================
 // RUNTIME STATE
 // ============================================================
 
 const eligible = new Set();
-
 const previousClose = new Map();
-
 const liveMarket = new Map();
 
 const top50 = new Set();
-
 const top50Info = new Map();
 
 const currentBars = new Map();
-
 const barHistory = new Map();
 
+const stochBars = new Map();
+const stochHistory = new Map();
+const stochValues = new Map();
+
+const sessionVWAP = new Map();
+
 const lastAlert = new Map();
+const lastStochAlert = new Map();
+
+const lastVolumeSignal = new Map();
+const lastStochSignal = new Map();
+const lastCombinedPair = new Map();
 
 let ws = null;
-
 let reconnectTimer = null;
 
-let lastRankAt = 0;
+let authenticated = false;
+let subscribed = false;
+let stopping = false;
+let ready = false;
+let refreshingSession = false;
 
+let lastRankAt = 0;
 let lastTop50LogAt = 0;
+let lastDataAt = 0;
 
 let previousCloseDate = null;
+let sessionDate = null;
+
+let volumeAlertCount = 0;
+let stochAlertCount = 0;
+let combinedAlertCount = 0;
+
+let telegramSuccess = 0;
+let telegramErrors = 0;
 
 // ============================================================
-// TIME HELPERS
+// PACIFIC TIME HELPERS
 // ============================================================
+
+const pacificFormatter =
+  new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+
+let cachedSecond = -1;
+let cachedParts = null;
 
 function pacificParts(timestamp = Date.now()) {
-  return Object.fromEntries(
-    new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Los_Angeles",
-      hour12: false,
+  const second = Math.floor(timestamp / 1000);
 
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
+  if (second === cachedSecond && cachedParts) {
+    return cachedParts;
+  }
 
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    })
+  cachedSecond = second;
+
+  cachedParts = Object.fromEntries(
+    pacificFormatter
       .formatToParts(new Date(timestamp))
       .map(x => [x.type, x.value])
   );
+
+  return cachedParts;
+}
+
+function pacificDate(timestamp = Date.now()) {
+  const p = pacificParts(timestamp);
+
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function decimalHour(timestamp) {
+  const p = pacificParts(timestamp);
+
+  return Number(p.hour) +
+    Number(p.minute) / 60 +
+    Number(p.second) / 3600;
 }
 
 function scannerActive(timestamp = Date.now()) {
-  const hour = Number(
-    pacificParts(timestamp).hour
-  );
+  const hour = decimalHour(timestamp);
 
-  return (
-    hour >= SCAN_START_HOUR_PT &&
-    hour < SCAN_END_HOUR_PT
-  );
+  return hour >= SCAN_START_HOUR_PT &&
+    hour < SCAN_END_HOUR_PT;
 }
 
-function bucket30Seconds(timestamp) {
-  return (
-    Math.floor(timestamp / 30000) *
-    30000
-  );
+function stochasticActive(timestamp) {
+  const hour = decimalHour(timestamp);
+
+  return hour >= STOCH_START_HOUR_PT &&
+    hour < STOCH_END_HOUR_PT;
 }
 
-function dateFromPacificOffset(daysBack = 0) {
-  const now = new Date();
+function timeLabel(timestamp) {
+  const p = pacificParts(timestamp);
 
-  const parts = pacificParts(
-    now.getTime() -
-      daysBack * 86400000
+  return `${p.hour}:${p.minute}:${p.second} PT`;
+}
+
+function dateFromPacificOffset(daysBack) {
+  const today = pacificDate();
+
+  const d = new Date(
+    `${today}T12:00:00Z`
   );
 
-  return (
-    `${parts.year}-` +
-    `${parts.month}-` +
-    `${parts.day}`
-  );
+  d.setUTCDate(d.getUTCDate() - daysBack);
+
+  return d.toISOString().slice(0, 10);
+}
+
+function bucket(timestamp, duration) {
+  return Math.floor(timestamp / duration) *
+    duration;
 }
 
 // ============================================================
@@ -179,7 +322,9 @@ function dateFromPacificOffset(daysBack = 0) {
 // ============================================================
 
 async function fetchJson(url) {
-  const response = await fetch(url);
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(30000)
+  });
 
   const text = await response.text();
 
@@ -189,175 +334,140 @@ async function fetchJson(url) {
     );
   }
 
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new Error(
-      `Invalid JSON response: ${text.slice(0, 300)}`
-    );
-  }
+  return JSON.parse(text);
+}
+
+function withApiKey(url) {
+  const u = new URL(url);
+
+  u.searchParams.set("apiKey", API_KEY);
+
+  return u.toString();
 }
 
 // ============================================================
-// FILTER BAD SECURITY TYPES
+// FILTER SECURITY TYPES
 // ============================================================
 
 function descriptionLooksLikeJunk(description = "") {
-  const d =
-    String(description).toLowerCase();
+  const d = String(description).toLowerCase();
 
-  return (
-    d.includes("warrant") ||
-    d.includes("right") ||
-    d.includes("unit") ||
-    d.includes("preferred") ||
-    d.includes("preference") ||
-    d.includes("exchange traded fund") ||
-    d.includes("exchange-traded fund") ||
-    d.includes("etf") ||
-    d.includes("exchange traded note") ||
-    d.includes("exchange-traded note") ||
-    d.includes("etn") ||
-    d.includes("closed end fund") ||
-    d.includes("closed-end fund") ||
-    d.includes("index") ||
-    d.includes("basket")
-  );
+  return [
+    "warrant",
+    "right",
+    "unit",
+    "preferred",
+    "preference",
+    "exchange traded fund",
+    "exchange-traded fund",
+    "etf",
+    "exchange traded note",
+    "exchange-traded note",
+    "etn",
+    "closed end fund",
+    "closed-end fund",
+    "index",
+    "basket"
+  ].some(word => d.includes(word));
 }
 
 async function loadTickerTypeBlacklist() {
   try {
-    const url =
-      `https://api.massive.com/v3/reference/tickers/types` +
-      `?asset_class=stocks` +
-      `&locale=us` +
-      `&apiKey=${encodeURIComponent(API_KEY)}`;
+    const data = await fetchJson(
+      withApiKey(
+        "https://api.massive.com/v3/reference/tickers/types" +
+        "?asset_class=stocks&locale=us"
+      )
+    );
 
-    const data =
-      await fetchJson(url);
-
-    const results =
-      Array.isArray(data?.results)
-        ? data.results
-        : [];
-
-    for (const item of results) {
-      const code =
-        String(item?.code || "")
-          .toUpperCase();
-
-      const description =
-        String(item?.description || "");
+    for (const item of data.results || []) {
+      const code = String(
+        item.code || ""
+      ).toUpperCase();
 
       if (
         code &&
-        descriptionLooksLikeJunk(
-          description
-        )
+        descriptionLooksLikeJunk(item.description)
       ) {
         excludedTypeCodes.add(code);
       }
     }
 
     console.log(
-      `[TYPES] Excluding ${excludedTypeCodes.size} instrument types`
+      `[TYPES] Excluding ${excludedTypeCodes.size} types`
     );
   } catch (error) {
-    console.error(
-      "[TYPES]",
-      error.message
-    );
+    console.error("[TYPES]", error.message);
   }
 }
 
 // ============================================================
-// BUILD ELIGIBLE STOCK UNIVERSE
+// LOAD ELIGIBLE STOCKS
 // ============================================================
 
-function validTickerSymbol(ticker) {
-  return /^[A-Z]{1,5}$/.test(ticker);
-}
-
 async function loadEligibleStocks() {
-  eligible.clear();
+  const nextEligible = new Set();
 
-  let url =
-    `https://api.massive.com/v3/reference/tickers` +
-    `?market=stocks` +
-    `&active=true` +
-    `&limit=1000` +
-    `&sort=ticker` +
-    `&order=asc` +
-    `&apiKey=${encodeURIComponent(API_KEY)}`;
+  let url = withApiKey(
+    "https://api.massive.com/v3/reference/tickers" +
+    "?market=stocks&active=true&limit=1000" +
+    "&sort=ticker&order=asc"
+  );
 
   let pages = 0;
-
   let rejectedType = 0;
   let rejectedExchange = 0;
   let rejectedSymbol = 0;
 
   while (url && pages < 100) {
-    const data =
-      await fetchJson(url);
+    const data = await fetchJson(url);
 
-    const results =
-      Array.isArray(data?.results)
-        ? data.results
-        : [];
+    for (const stock of data.results || []) {
+      const ticker = String(
+        stock.ticker || ""
+      ).toUpperCase();
 
-    for (const stock of results) {
-      const ticker =
-        String(stock?.ticker || "")
-          .toUpperCase();
+      const type = String(
+        stock.type || ""
+      ).toUpperCase();
 
-      const type =
-        String(stock?.type || "")
-          .toUpperCase();
+      const exchange = String(
+        stock.primary_exchange || ""
+      ).toUpperCase();
 
-      const exchange =
-        String(
-          stock?.primary_exchange || ""
-        ).toUpperCase();
-
-      if (
-        !ticker ||
-        !validTickerSymbol(ticker)
-      ) {
+      if (!/^[A-Z]{1,5}$/.test(ticker)) {
         rejectedSymbol++;
         continue;
       }
 
-      if (
-        excludedTypeCodes.has(type)
-      ) {
+      if (excludedTypeCodes.has(type)) {
         rejectedType++;
         continue;
       }
 
-      if (
-        !ALLOWED_EXCHANGES.has(exchange)
-      ) {
+      if (!ALLOWED_EXCHANGES.has(exchange)) {
         rejectedExchange++;
         continue;
       }
 
-      eligible.add(ticker);
+      nextEligible.add(ticker);
     }
 
-    const next =
-      data?.next_url;
-
-    if (!next) break;
-
-    url = next.includes("apiKey=")
-      ? next
-      : `${next}${
-          next.includes("?") ? "&" : "?"
-        }apiKey=${encodeURIComponent(
-          API_KEY
-        )}`;
+    url = data.next_url
+      ? withApiKey(data.next_url)
+      : null;
 
     pages++;
+  }
+
+  if (!nextEligible.size) {
+    throw new Error("Empty stock universe");
+  }
+
+  eligible.clear();
+
+  for (const ticker of nextEligible) {
+    eligible.add(ticker);
   }
 
   console.log(
@@ -369,77 +479,54 @@ async function loadEligibleStocks() {
 }
 
 // ============================================================
-// LOAD TRUE PREVIOUS TRADING-DAY CLOSE
+// PREVIOUS TRADING-DAY CLOSE
 // ============================================================
 
-// Important:
-// This never uses today's trading date.
-//
-// We start with "yesterday Pacific time"
-// and work backward until Massive returns
-// a real trading session.
-//
-// adjusted=false is intentional.
-// We are comparing raw prior close
-// against raw live prices.
-
 async function loadPreviousCloses() {
-  previousClose.clear();
-
-  for (
-    let daysBack = 1;
-    daysBack <= 10;
-    daysBack++
-  ) {
-    const date =
-      dateFromPacificOffset(daysBack);
+  for (let daysBack = 1; daysBack <= 10; daysBack++) {
+    const date = dateFromPacificOffset(daysBack);
 
     try {
-      const url =
-        `https://api.massive.com/v2/aggs/grouped/locale/us/market/stocks/${date}` +
-        `?adjusted=false` +
-        `&include_otc=false` +
-        `&apiKey=${encodeURIComponent(API_KEY)}`;
+      const data = await fetchJson(
+        withApiKey(
+          "https://api.massive.com/v2/aggs/grouped/" +
+          `locale/us/market/stocks/${date}` +
+          "?adjusted=false&include_otc=false"
+        )
+      );
 
-      const data =
-        await fetchJson(url);
-
-      const results =
-        Array.isArray(data?.results)
-          ? data.results
-          : [];
+      const results = data.results || [];
 
       if (results.length < 100) {
         continue;
       }
 
+      const closes = new Map();
+
       for (const row of results) {
-        const ticker =
-          String(row?.T || "")
-            .toUpperCase();
+        const ticker = String(
+          row.T || ""
+        ).toUpperCase();
 
-        const close =
-          Number(row?.c || 0);
+        const close = Number(row.c || 0);
 
-        if (
-          eligible.has(ticker) &&
-          close > 0
-        ) {
-          previousClose.set(
-            ticker,
-            close
-          );
+        if (eligible.has(ticker) && close > 0) {
+          closes.set(ticker, close);
         }
       }
 
-      if (
-        previousClose.size > 100
-      ) {
-        previousCloseDate =
-          date;
+      if (closes.size > 100) {
+        previousClose.clear();
+
+        for (const [ticker, close] of closes) {
+          previousClose.set(ticker, close);
+        }
+
+        previousCloseDate = date;
 
         console.log(
-          `[PREVCLOSE] Loaded ${previousClose.size} UNADJUSTED closes from ${date}`
+          `[PREVCLOSE] Loaded ${previousClose.size} ` +
+          `UNADJUSTED closes from ${date}`
         );
 
         return;
@@ -458,31 +545,84 @@ async function loadPreviousCloses() {
 }
 
 // ============================================================
-// BUILD LIVE TOP 50
+// DAILY SESSION RESET
+// ============================================================
+
+function clearSessionState() {
+  for (const map of [
+    liveMarket,
+    top50Info,
+    currentBars,
+    barHistory,
+    stochBars,
+    stochHistory,
+    stochValues,
+    sessionVWAP,
+    lastAlert,
+    lastStochAlert,
+    lastVolumeSignal,
+    lastStochSignal,
+    lastCombinedPair
+  ]) {
+    map.clear();
+  }
+
+  top50.clear();
+
+  lastRankAt = 0;
+  lastTop50LogAt = 0;
+  lastDataAt = 0;
+}
+
+async function refreshDailySession() {
+  const today = pacificDate();
+
+  if (
+    today === sessionDate ||
+    refreshingSession
+  ) {
+    return;
+  }
+
+  refreshingSession = true;
+  ready = false;
+
+  try {
+    console.log(`[SESSION] Refreshing ${today}`);
+
+    clearSessionState();
+
+    await loadEligibleStocks();
+    await loadPreviousCloses();
+
+    sessionDate = today;
+    ready = true;
+
+    console.log(`[SESSION] Ready ${sessionDate}`);
+  } catch (error) {
+    console.error("[SESSION]", error.message);
+  } finally {
+    refreshingSession = false;
+  }
+}
+
+// ============================================================
+// LIVE TOP 50 RANKING
 // ============================================================
 
 function rebuildTop50() {
+  if (!ready) return;
+
   const ranked = [];
 
-  for (
-    const [ticker, live]
-    of liveMarket
-  ) {
-    if (
-      !eligible.has(ticker)
-    ) {
-      continue;
-    }
+  for (const [ticker, live] of liveMarket) {
+    if (!eligible.has(ticker)) continue;
 
-    const prev =
-      previousClose.get(ticker);
+    const prev = previousClose.get(ticker);
 
-    if (!(prev > 0)) {
-      continue;
-    }
+    if (!(prev > 0)) continue;
 
-    const price =
-      Number(live.price || 0);
+    const price = live.price;
 
     if (
       price < PRICE_MIN ||
@@ -491,93 +631,60 @@ function rebuildTop50() {
       continue;
     }
 
-    const percent =
-      ((price - prev) / prev) *
-      100;
+    const pct = ((price - prev) / prev) * 100;
 
-    if (
-      !Number.isFinite(percent) ||
-      percent <= 0
-    ) {
+    if (!Number.isFinite(pct) || pct <= 0) {
       continue;
     }
 
     ranked.push({
       ticker,
       price,
-      pct: percent,
-
-      dayVolume:
-        Number(
-          live.dayVolume || 0
-        ),
-
-      updatedAt:
-        live.updatedAt,
+      pct,
+      dayVolume: live.dayVolume,
+      updatedAt: live.updatedAt
     });
   }
 
   ranked.sort(
-    (a, b) => {
-
-      if (b.pct !== a.pct) {
-        return b.pct - a.pct;
-      }
-
-      return (
-        b.dayVolume -
-        a.dayVolume
-      );
-    }
+    (a, b) =>
+      b.pct - a.pct ||
+      b.dayVolume - a.dayVolume
   );
 
-  const leaders =
-    ranked.slice(
-      0,
-      TOP_GAINERS_LIMIT
-    );
+  const leaders = ranked.slice(
+    0,
+    TOP_GAINERS_LIMIT
+  );
 
   top50.clear();
-
   top50Info.clear();
 
-  leaders.forEach(
-    (stock, index) => {
+  leaders.forEach((stock, index) => {
+    const info = {
+      ...stock,
+      rank: index + 1
+    };
 
-      const info = {
-        ...stock,
-        rank:
-          index + 1,
-      };
+    top50.add(stock.ticker);
+    top50Info.set(stock.ticker, info);
+  });
 
-      top50.add(
-        stock.ticker
-      );
-
-      top50Info.set(
-        stock.ticker,
-        info
-      );
-    }
-  );
-
-  lastRankAt =
-    Date.now();
+  lastRankAt = Date.now();
 
   if (
-    Date.now() -
-      lastTop50LogAt >=
+    Date.now() - lastTop50LogAt >=
     TOP50_LOG_MS
   ) {
-    lastTop50LogAt =
-      Date.now();
+    lastTop50LogAt = Date.now();
 
     console.log(
       `[TOP50] count=${leaders.length} | ` +
-      leaders
+      [...top50Info.values()]
         .map(
           x =>
-            `#${x.rank || ""}${x.ticker} +${x.pct.toFixed(1)}%`
+            `#${x.rank} ${x.ticker} ` +
+            `+${x.pct.toFixed(1)}%`
         )
         .join(" | ")
     );
@@ -585,301 +692,434 @@ function rebuildTop50() {
 }
 
 // ============================================================
-// 30-SECOND BAR HISTORY
+// CANDLE BUILDING
 // ============================================================
 
-function rememberCompletedBar(
+function createBar(message, start) {
+  const price = Number(message.c);
+
+  return {
+    start,
+    open: Number(message.o || price),
+    high: Number(message.h || price),
+    low: Number(message.l || price),
+    close: price,
+    volume: Number(message.v || 0),
+    lastSecond: Number(message.s)
+  };
+}
+
+function updateBar(bar, message) {
+  const timestamp = Number(message.s);
+
+  // Ignore duplicate or out-of-order seconds.
+  if (timestamp <= bar.lastSecond) return;
+
+  const price = Number(message.c);
+
+  bar.high = Math.max(
+    bar.high,
+    Number(message.h || price)
+  );
+
+  bar.low = Math.min(
+    bar.low,
+    Number(message.l || price)
+  );
+
+  bar.close = price;
+  bar.volume += Number(message.v || 0);
+  bar.lastSecond = timestamp;
+}
+
+function processBar(
+  map,
   ticker,
-  bar
+  message,
+  duration,
+  onComplete
 ) {
-  const history =
-    barHistory.get(ticker) || [];
+  const start = bucket(
+    Number(message.s),
+    duration
+  );
+
+  let bar = map.get(ticker);
+
+  if (bar && start < bar.start) {
+    return;
+  }
+
+  if (!bar || start > bar.start) {
+    if (bar) {
+      map.delete(ticker);
+      onComplete(ticker, bar);
+    }
+
+    map.set(
+      ticker,
+      createBar(message, start)
+    );
+
+    return;
+  }
+
+  updateBar(bar, message);
+}
+
+function rememberBar(map, ticker, bar, limit) {
+  const history = map.get(ticker) || [];
+
+  const last = history[history.length - 1];
+
+  if (last && last.start >= bar.start) {
+    return false;
+  }
 
   history.push(bar);
 
-  if (
-    history.length > 4
-  ) {
+  if (history.length > limit) {
     history.shift();
   }
 
-  barHistory.set(
-    ticker,
-    history
-  );
-}
+  map.set(ticker, history);
 
-function getPreviousCompletedBar(
-  ticker,
-  currentStart
-) {
-  const history =
-    barHistory.get(ticker) || [];
-
-  return (
-    [...history]
-      .reverse()
-      .find(
-        bar =>
-          bar.start ===
-          currentStart - 30000
-      ) || null
-  );
+  return true;
 }
 
 // ============================================================
-// PROCESS MASSIVE PER-SECOND AGGREGATES
+// VWAP
 // ============================================================
 
-function onSecondAggregate(message) {
-  const ticker =
-    String(message?.sym || "")
-      .toUpperCase();
+function updateVWAP(ticker, message) {
+  const timestamp = Number(message.s);
 
-  const timestamp =
-    Number(
-      message?.s ||
-      Date.now()
-    );
-
-  const price =
-    Number(
-      message?.c || 0
-    );
-
-  if (
-    !ticker ||
-    !eligible.has(ticker) ||
-    !(price > 0)
-  ) {
+  // Regular-session VWAP: 6:30 AM PT onward.
+  if (decimalHour(timestamp) < 6.5) {
     return;
   }
 
-  // Update live market price
-  liveMarket.set(
-    ticker,
-    {
-      price,
+  const volume = Number(message.v || 0);
 
-      dayVolume:
-        Number(
-          message?.av || 0
-        ),
+  if (!(volume > 0)) return;
 
-      updatedAt:
-        timestamp,
-    }
+  const typicalPrice =
+    (
+      Number(message.h || message.c) +
+      Number(message.l || message.c) +
+      Number(message.c)
+    ) / 3;
+
+  const price = Number(
+    message.vw || typicalPrice
   );
 
-  // Rebuild Top 50 periodically
-  if (
-    Date.now() -
-      lastRankAt >=
-    RANK_REFRESH_MS
-  ) {
-    rebuildTop50();
+  const state = sessionVWAP.get(ticker) || {
+    pv: 0,
+    volume: 0,
+    lastSecond: -1
+  };
+
+  if (timestamp <= state.lastSecond) return;
+
+  state.pv += price * volume;
+  state.volume += volume;
+  state.lastSecond = timestamp;
+
+  sessionVWAP.set(ticker, state);
+}
+
+function getVWAP(ticker) {
+  const state = sessionVWAP.get(ticker);
+
+  return state && state.volume > 0
+    ? state.pv / state.volume
+    : null;
+}
+
+// ============================================================
+// STOCHASTIC CALCULATION
+// ============================================================
+
+function average(values) {
+  return values.reduce(
+    (sum, value) => sum + value,
+    0
+  ) / values.length;
+}
+
+function calculateStochastic(history) {
+  const required =
+    STOCH_K_LENGTH +
+    STOCH_K_SMOOTH +
+    STOCH_D_LENGTH - 2;
+
+  if (history.length < required) {
+    return null;
   }
 
-  // Outside scan hours:
-  // still track live prices
-  // but do not build trigger bars.
-  if (
-    !scannerActive(timestamp)
-  ) {
-    return;
-  }
+  const rawK = [];
 
-  // Keep only stocks inside price range
-  if (
-    price < PRICE_MIN ||
-    price > PRICE_MAX
+  for (
+    let i = STOCH_K_LENGTH - 1;
+    i < history.length;
+    i++
   ) {
-    return;
-  }
-
-  const start =
-    bucket30Seconds(
-      timestamp
+    const window = history.slice(
+      i - STOCH_K_LENGTH + 1,
+      i + 1
     );
 
-  let bar =
-    currentBars.get(
-      ticker
-    );
+    let highest = -Infinity;
+    let lowest = Infinity;
 
-  // New 30-second candle
-  if (
-    !bar ||
-    bar.start !== start
-  ) {
-    if (bar) {
-      const previous =
-        getPreviousCompletedBar(
-          ticker,
-          bar.start
-        );
-
-      rememberCompletedBar(
-        ticker,
-        bar
-      );
-
-      evaluateCompletedBar(
-        ticker,
-        bar,
-        previous
-      ).catch(error => {
-        console.error(
-          `[EVAL][${ticker}]`,
-          error.message
-        );
-      });
+    for (const bar of window) {
+      highest = Math.max(highest, bar.high);
+      lowest = Math.min(lowest, bar.low);
     }
 
-    currentBars.set(
-      ticker,
+    const range = highest - lowest;
+
+    rawK.push(
+      range > 0
+        ? 100 *
+          (history[i].close - lowest) /
+          range
+        : null
+    );
+  }
+
+  const smoothK = [];
+
+  for (
+    let i = STOCH_K_SMOOTH - 1;
+    i < rawK.length;
+    i++
+  ) {
+    const window = rawK.slice(
+      i - STOCH_K_SMOOTH + 1,
+      i + 1
+    );
+
+    smoothK.push(
+      window.every(Number.isFinite)
+        ? average(window)
+        : null
+    );
+  }
+
+  const dWindow = smoothK.slice(
+    -STOCH_D_LENGTH
+  );
+
+  const k = smoothK[smoothK.length - 1];
+
+  if (
+    !Number.isFinite(k) ||
+    dWindow.length !== STOCH_D_LENGTH ||
+    !dWindow.every(Number.isFinite)
+  ) {
+    return null;
+  }
+
+  return {
+    k,
+    d: average(dWindow)
+  };
+}
+
+// ============================================================
+// TELEGRAM
+// ============================================================
+
+async function sendTelegram(text, type) {
+  console.log(
+    `[${type}]`,
+    text.replace(/\n/g, " | ")
+  );
+
+  if (
+    !TELEGRAM_BOT_TOKEN ||
+    !TELEGRAM_CHAT_ID
+  ) {
+    console.error(
+      "[TELEGRAM] Missing token or chat ID"
+    );
+
+    telegramErrors++;
+    return;
+  }
+
+  try {
+    const response = await fetch(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
       {
-        start,
+        method: "POST",
 
-        open:
-          Number(
-            message?.o ||
-            price
-          ),
+        headers: {
+          "content-type": "application/json"
+        },
 
-        high:
-          Number(
-            message?.h ||
-            price
-          ),
+        body: JSON.stringify({
+          chat_id: TELEGRAM_CHAT_ID,
+          text
+        }),
 
-        low:
-          Number(
-            message?.l ||
-            price
-          ),
-
-        close:
-          price,
-
-        volume:
-          Number(
-            message?.v || 0
-          ),
+        signal: AbortSignal.timeout(10000)
       }
     );
 
-    return;
+    const result = await response.json();
+
+    if (!response.ok || !result.ok) {
+      telegramErrors++;
+
+      console.error(
+        "[TELEGRAM]",
+        response.status,
+        result.description || "Send failed"
+      );
+
+      return;
+    }
+
+    telegramSuccess++;
+
+    console.log(
+      `[TELEGRAM] Sent ${type}`
+    );
+  } catch {
+    telegramErrors++;
+
+    console.error(
+      "[TELEGRAM] Request failed or timed out"
+    );
   }
+}
 
-  // Update current 30-second bar
-  bar.high =
-    Math.max(
-      bar.high,
-      Number(
-        message?.h ||
-        price
-      )
-    );
-
-  bar.low =
-    Math.min(
-      bar.low,
-      Number(
-        message?.l ||
-        price
-      )
-    );
-
-  bar.close =
-    price;
-
-  bar.volume +=
-    Number(
-      message?.v || 0
-    );
+function dispatch(text, type) {
+  sendTelegram(text, type).catch(() => {
+    console.error("[TELEGRAM] Unexpected error");
+  });
 }
 
 // ============================================================
-// ALERT LOGIC
+// COMBINED CONFIRMATION
 // ============================================================
 
-async function evaluateCompletedBar(
-  ticker,
-  bar,
-  previous
-) {
-  if (!previous) {
+function checkCombined(ticker) {
+  if (!COMBINED_ALERT_ENABLED) return;
+
+  const volume = lastVolumeSignal.get(ticker);
+  const stoch = lastStochSignal.get(ticker);
+  const info = top50Info.get(ticker);
+
+  if (!volume || !stoch || !info) return;
+
+  const difference = Math.abs(
+    volume.time - stoch.time
+  );
+
+  if (
+    difference >
+    COMBINED_WINDOW_SEC * 1000
+  ) {
     return;
   }
 
-  const info =
-    top50Info.get(ticker);
+  const pair = `${volume.time}:${stoch.time}`;
 
-  const isTop50 =
-    top50.has(ticker);
+  if (lastCombinedPair.get(ticker) === pair) {
+    return;
+  }
 
-  const green =
-    bar.close >
-    bar.open;
+  lastCombinedPair.set(ticker, pair);
+  combinedAlertCount++;
+
+  dispatch(
+`🔥 STOCHASTIC + VOLUME CONFIRMATION
+
+${ticker} | Rank #${info.rank}
+
+Price: $${info.price.toFixed(2)}
+Day: +${info.pct.toFixed(2)}%
+
+30s Volume: ${volume.volume.toLocaleString()}
+Volume spike: ${volume.ratio.toFixed(2)}x
+
+Stochastic %K: ${stoch.k.toFixed(2)}
+Stochastic %D: ${stoch.d.toFixed(2)}
+
+Both signals within ${COMBINED_WINDOW_SEC} seconds
+
+${timeLabel(Math.max(volume.time, stoch.time))}`,
+    "COMBINED"
+  );
+}
+
+// ============================================================
+// EXISTING 30-SECOND VOLUME SCANNER
+// ============================================================
+
+function completeVolumeBar(ticker, bar) {
+  const history = barHistory.get(ticker) || [];
+
+  const previous = history.find(
+    x => x.start === bar.start - 30000
+  );
+
+  if (
+    !rememberBar(
+      barHistory,
+      ticker,
+      bar,
+      4
+    )
+  ) {
+    return;
+  }
+
+  if (!previous) return;
+
+  const info = top50Info.get(ticker);
+
+  if (!info) return;
+
+  if (!scannerActive(bar.start)) return;
+
+  if (
+    bar.close < PRICE_MIN ||
+    bar.close > PRICE_MAX
+  ) {
+    return;
+  }
+
+  const green = bar.close > bar.open;
 
   const higherClose =
-    bar.close >
-    previous.close;
+    bar.close > previous.close;
 
   const ratio =
     previous.volume > 0
-      ? bar.volume /
-        previous.volume
+      ? bar.volume / previous.volume
       : 0;
 
   const enoughVolume =
-    bar.volume >=
-    MIN_TRIGGER_VOLUME;
+    bar.volume >= MIN_TRIGGER_VOLUME;
 
-  // Log EVERY Top-50 completed candle.
-  //
-  // This tells you whether a stock was scanned
-  // even when it did not alert.
-  if (isTop50) {
-    console.log(
-      `[SCAN50] ` +
-      `#${info?.rank || "?"} ` +
-      `${ticker} ` +
-      `day=+${Number(
-        info?.pct || 0
-      ).toFixed(2)}% ` +
-      `V=${Math.round(
-        bar.volume
-      )} ` +
-      `prevV=${Math.round(
-        previous.volume
-      )} ` +
-      `x=${ratio.toFixed(
-        2
-      )} ` +
-      `green=${green} ` +
-      `higherClose=${higherClose} ` +
-      `minVolPass=${enoughVolume}`
-    );
-  }
+  console.log(
+    `[SCAN50] #${info.rank} ${ticker} ` +
+    `day=+${info.pct.toFixed(2)}% ` +
+    `V=${Math.round(bar.volume)} ` +
+    `prevV=${Math.round(previous.volume)} ` +
+    `x=${ratio.toFixed(2)} ` +
+    `green=${green} ` +
+    `higherClose=${higherClose} ` +
+    `minVolPass=${enoughVolume}`
+  );
 
-  // ========================================================
-  // EXACT ALERT RULES
-  // ========================================================
+  if (!green) return;
 
-  // Must be current Top 50
-  if (!isTop50) {
-    return;
-  }
-
-  // Current candle must be green
-  if (!green) {
-    return;
-  }
-
-  // Optional:
-  // current close > previous 30-sec close
   if (
     REQUIRE_HIGHER_CLOSE &&
     !higherClose
@@ -887,71 +1127,40 @@ async function evaluateCompletedBar(
     return;
   }
 
-  // YOUR MINIMUM VOLUME VARIABLE
+  if (!enoughVolume) return;
+  if (previous.volume <= 0) return;
+  if (ratio < VOLUME_MULTIPLIER) return;
+
+  const signalTime = bar.start + 30000;
+
+  lastVolumeSignal.set(ticker, {
+    time: signalTime,
+    volume: Math.round(bar.volume),
+    ratio
+  });
+
+  const now = Date.now();
+  const last = lastAlert.get(ticker) || 0;
+
   if (
-    bar.volume <
-    MIN_TRIGGER_VOLUME
+    ALERT_COOLDOWN_SEC > 0 &&
+    now - last < ALERT_COOLDOWN_SEC * 1000
   ) {
+    checkCombined(ticker);
     return;
   }
 
-  if (
-    previous.volume <= 0
-  ) {
-    return;
-  }
+  lastAlert.set(ticker, now);
+  volumeAlertCount++;
 
-  // YOUR MULTIPLIER VARIABLE
-  if (
-    ratio <
-    VOLUME_MULTIPLIER
-  ) {
-    return;
-  }
-
-  // ========================================================
-  // COOLDOWN
-  // ========================================================
-
-  const now =
-    Date.now();
-
-  const last =
-    lastAlert.get(ticker) ||
-    0;
-
-  if (
-    ALERT_COOLDOWN_SEC >
-      0 &&
-    now - last <
-      ALERT_COOLDOWN_SEC *
-        1000
-  ) {
-    return;
-  }
-
-  lastAlert.set(
-    ticker,
-    now
-  );
-
-  // ========================================================
-  // TELEGRAM MESSAGE
-  // ========================================================
-
-  const time =
-    pacificParts(
-      bar.start
-    );
-
-  const text =
+  dispatch(
 `🚨 TOP-50 30-SEC VOLUME SPIKE
 
-${ticker} | Rank #${info?.rank || "?"}
+${ticker} | Rank #${info.rank}
 
 Price: $${bar.close.toFixed(2)}
 
-Day: +${Number(info?.pct || 0).toFixed(2)}%
+Day: +${info.pct.toFixed(2)}%
 
 30s Volume:
 ${Math.round(bar.volume).toLocaleString()}
@@ -967,60 +1176,336 @@ GREEN candle
 Higher close:
 ${higherClose ? "YES" : "NO"}
 
-${time.hour}:${time.minute}:${time.second} PT`;
-
-  console.log(
-    "[ALERT]",
-    text.replace(
-      /\n/g,
-      " | "
-    )
+${timeLabel(bar.start)}`,
+    "ALERT"
   );
 
+  checkCombined(ticker);
+}
+
+// ============================================================
+// NEW STOCHASTIC BOTTOM CURL SCANNER
+// ============================================================
+
+function completeStochBar(ticker, bar) {
+  if (!STOCH_ENABLED) return;
+
+  const history = stochHistory.get(ticker) || [];
+
+  const lastBar = history[history.length - 1];
+
+  // Reset indicator history after a missing candle.
+  // Prevent false curls across trading gaps.
   if (
-    TELEGRAM_BOT_TOKEN &&
-    TELEGRAM_CHAT_ID
+    lastBar &&
+    bar.start > lastBar.start + STOCH_MS
   ) {
-    try {
-      const response =
-        await fetch(
-          `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
-          {
-            method:
-              "POST",
+    stochHistory.delete(ticker);
+    stochValues.delete(ticker);
+  }
 
-            headers: {
-              "content-type":
-                "application/json",
-            },
+  if (
+    !rememberBar(
+      stochHistory,
+      ticker,
+      bar,
+      STOCH_HISTORY_LIMIT
+    )
+  ) {
+    return;
+  }
 
-            body:
-              JSON.stringify({
-                chat_id:
-                  TELEGRAM_CHAT_ID,
+  const current = calculateStochastic(
+    stochHistory.get(ticker)
+  );
 
-                text,
-              }),
-          }
-        );
+  if (!current) return;
 
-      if (!response.ok) {
-        console.error(
-          "[TELEGRAM]",
-          response.status,
-          (
-            await response.text()
-          ).slice(
-            0,
-            300
-          )
-        );
+  const values = stochValues.get(ticker) || [];
+
+  values.push({
+    ...current,
+    start: bar.start
+  });
+
+  if (values.length > 3) {
+    values.shift();
+  }
+
+  stochValues.set(ticker, values);
+
+  if (values.length < 3) return;
+
+  const older = values[0];
+  const previous = values[1];
+  const latest = values[2];
+
+  const info = top50Info.get(ticker);
+
+  if (!info) return;
+
+  if (!stochasticActive(bar.start)) return;
+
+  if (
+    bar.close < PRICE_MIN ||
+    bar.close > PRICE_MAX
+  ) {
+    return;
+  }
+
+  const curl = latest.k - previous.k;
+
+  const wasFalling =
+    previous.k < older.k;
+
+  const rising =
+    latest.k > previous.k;
+
+  const oversold =
+    previous.k <= STOCH_OVERSOLD;
+
+  const previousGap =
+    previous.d - previous.k;
+
+  const currentGap =
+    latest.d - latest.k;
+
+  const narrowing =
+    previousGap > 0 &&
+    currentGap < previousGap;
+
+  const crossover =
+    previous.k <= previous.d &&
+    latest.k > latest.d;
+
+  const green =
+    bar.close > bar.open;
+
+  const vwap = getVWAP(ticker);
+
+  const aboveVWAP =
+    vwap !== null &&
+    bar.close > vwap;
+
+  const earlyCurl =
+    oversold &&
+    wasFalling &&
+    rising &&
+    curl >= STOCH_MIN_CURL &&
+    (narrowing || crossover);
+
+  const confirmedCross =
+    crossover &&
+    Math.min(previous.k, older.k)
+      <= STOCH_OVERSOLD &&
+    curl >= STOCH_MIN_CURL;
+
+  if (STOCH_LOG) {
+    console.log(
+      `[STOCH50] #${info.rank} ${ticker} ` +
+      `K=${latest.k.toFixed(2)} ` +
+      `D=${latest.d.toFixed(2)} ` +
+      `curl=${curl.toFixed(2)} ` +
+      `oversold=${oversold} ` +
+      `earlyCurl=${earlyCurl} ` +
+      `cross=${crossover} ` +
+      `aboveVWAP=${aboveVWAP}`
+    );
+  }
+
+  if (STOCH_REQUIRE_CROSSOVER) {
+    if (!confirmedCross) return;
+  } else {
+    if (!earlyCurl) return;
+  }
+
+  if (STOCH_REQUIRE_GREEN && !green) {
+    return;
+  }
+
+  if (
+    STOCH_REQUIRE_ABOVE_VWAP &&
+    !aboveVWAP
+  ) {
+    return;
+  }
+
+  if (bar.volume < STOCH_MIN_VOLUME) {
+    return;
+  }
+
+  const signalTime = bar.start + STOCH_MS;
+
+  if (STOCH_REQUIRE_VOLUME_SPIKE) {
+    const volume = lastVolumeSignal.get(ticker);
+
+    if (
+      !volume ||
+      Math.abs(signalTime - volume.time) >
+        COMBINED_WINDOW_SEC * 1000
+    ) {
+      return;
+    }
+  }
+
+  lastStochSignal.set(ticker, {
+    time: signalTime,
+    k: latest.k,
+    d: latest.d
+  });
+
+  const now = Date.now();
+
+  const last =
+    lastStochAlert.get(ticker) || 0;
+
+  if (
+    STOCH_COOLDOWN_SEC > 0 &&
+    now - last < STOCH_COOLDOWN_SEC * 1000
+  ) {
+    checkCombined(ticker);
+    return;
+  }
+
+  lastStochAlert.set(ticker, now);
+  stochAlertCount++;
+
+  dispatch(
+`🟢 STOCHASTIC BOTTOM CURL
+
+${ticker} | Rank #${info.rank}
+
+Price: $${bar.close.toFixed(2)}
+Day: +${info.pct.toFixed(2)}%
+
+Timeframe: ${STOCH_TIMEFRAME_SEC} seconds
+
+Stochastic %K:
+${previous.k.toFixed(2)} → ${latest.k.toFixed(2)}
+
+Stochastic %D:
+${latest.d.toFixed(2)}
+
+Upward curl: +${curl.toFixed(2)}
+
+Bullish crossover: ${crossover ? "YES" : "NO"}
+
+Green candle: ${green ? "YES" : "NO"}
+
+VWAP: ${vwap === null ? "N/A" : "$" + vwap.toFixed(3)}
+
+Above VWAP: ${aboveVWAP ? "YES" : "NO"}
+
+Candle volume: ${Math.round(bar.volume).toLocaleString()}
+
+${timeLabel(signalTime)}`,
+    "STOCH_ALERT"
+  );
+
+  checkCombined(ticker);
+}
+
+// ============================================================
+// PROCESS MASSIVE SECOND AGGREGATES
+// ============================================================
+
+function onSecondAggregate(message) {
+  if (!ready) return;
+
+  const ticker = String(
+    message.sym || ""
+  ).toUpperCase();
+
+  const timestamp = Number(message.s);
+  const price = Number(message.c);
+
+  if (
+    !eligible.has(ticker) ||
+    !Number.isFinite(timestamp) ||
+    !(price > 0)
+  ) {
+    return;
+  }
+
+  if (pacificDate(timestamp) !== sessionDate) {
+    return;
+  }
+
+  const previous = liveMarket.get(ticker);
+
+  if (
+    previous &&
+    timestamp <= previous.updatedAt
+  ) {
+    return;
+  }
+
+  lastDataAt = Date.now();
+
+  liveMarket.set(ticker, {
+    price,
+    dayVolume: Number(message.av || 0),
+    updatedAt: timestamp
+  });
+
+  // Track all eligible stocks, not only
+  // the stocks currently in the Top 50.
+
+  if (STOCH_ENABLED) {
+    updateVWAP(ticker, message);
+  }
+
+  if (scannerActive(timestamp)) {
+    processBar(
+      currentBars,
+      ticker,
+      message,
+      30000,
+      completeVolumeBar
+    );
+  }
+
+  // Build stochastic history before the
+  // stochastic alert window begins.
+
+  if (STOCH_ENABLED) {
+    processBar(
+      stochBars,
+      ticker,
+      message,
+      STOCH_MS,
+      completeStochBar
+    );
+  }
+}
+
+// ============================================================
+// COMPLETE CANDLES ON TIME
+// ============================================================
+
+// Do not wait for another trade to arrive
+// before evaluating a completed candle.
+
+function flushCompletedBars() {
+  if (!ready) return;
+
+  const cutoff = Date.now() - BAR_GRACE_MS;
+
+  for (const [ticker, bar] of currentBars) {
+    if (bar.start + 30000 <= cutoff) {
+      currentBars.delete(ticker);
+
+      completeVolumeBar(ticker, bar);
+    }
+  }
+
+  if (STOCH_ENABLED) {
+    for (const [ticker, bar] of stochBars) {
+      if (bar.start + STOCH_MS <= cutoff) {
+        stochBars.delete(ticker);
+
+        completeStochBar(ticker, bar);
       }
-    } catch (error) {
-      console.error(
-        "[TELEGRAM]",
-        error.message
-      );
     }
   }
 }
@@ -1030,290 +1515,305 @@ ${time.hour}:${time.minute}:${time.second} PT`;
 // ============================================================
 
 function scheduleReconnect() {
-  if (reconnectTimer) {
-    return;
-  }
+  if (stopping || reconnectTimer) return;
 
-  reconnectTimer =
-    setTimeout(() => {
-      reconnectTimer =
-        null;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
 
-      connectWebSocket();
-    }, 5000);
+    connectWebSocket();
+  }, 5000);
 }
 
 function connectWebSocket() {
-  // Prevent accidental duplicate sockets
+  if (stopping) return;
+
   if (
     ws &&
     (
-      ws.readyState ===
-        WebSocket.OPEN ||
-      ws.readyState ===
-        WebSocket.CONNECTING
+      ws.readyState === WebSocket.OPEN ||
+      ws.readyState === WebSocket.CONNECTING
     )
   ) {
     return;
   }
 
-  console.log(
-    "[WS] connecting"
-  );
+  authenticated = false;
+  subscribed = false;
 
-  ws =
-    new WebSocket(
-      WS_URL
+  console.log("[WS] connecting");
+
+  const socket = new WebSocket(WS_URL);
+
+  ws = socket;
+
+  socket.on("open", () => {
+    console.log("[WS] connected");
+
+    socket.send(
+      JSON.stringify({
+        action: "auth",
+        params: API_KEY
+      })
     );
+  });
 
-  ws.on(
-    "open",
-    () => {
-      console.log(
-        "[WS] connected"
-      );
+  socket.on("message", raw => {
+    let messages;
 
-      ws.send(
-        JSON.stringify({
-          action:
-            "auth",
-
-          params:
-            API_KEY,
-        })
-      );
+    try {
+      messages = JSON.parse(raw.toString());
+    } catch {
+      return;
     }
-  );
 
-  ws.on(
-    "message",
-    raw => {
-      let messages;
+    if (!Array.isArray(messages)) {
+      messages = [messages];
+    }
 
-      try {
-        messages =
-          JSON.parse(
-            raw.toString()
+    for (const message of messages) {
+      if (message.ev === "status") {
+        console.log(
+          "[WS]",
+          message.status,
+          message.message || ""
+        );
+
+        if (message.status === "auth_success") {
+          authenticated = true;
+
+          socket.send(
+            JSON.stringify({
+              action: "subscribe",
+              params: "A.*"
+            })
           );
-      } catch {
-        return;
-      }
 
-      if (
-        !Array.isArray(
-          messages
-        )
-      ) {
-        messages =
-          [messages];
-      }
+          console.log("[WS] subscribing to A.*");
+        }
 
-      for (
-        const message
-        of messages
-      ) {
         if (
-          message.ev ===
-          "status"
+          message.status === "success" &&
+          String(message.message || "")
+            .includes("subscribed")
         ) {
-          console.log(
-            "[WS]",
-            message.status,
-            message.message ||
-              ""
-          );
-
-          if (
-            message.status ===
-            "auth_success"
-          ) {
-            ws.send(
-              JSON.stringify({
-                action:
-                  "subscribe",
-
-                params:
-                  "A.*",
-              })
-            );
-
-            console.log(
-              "[WS] subscribing to A.*"
-            );
-          }
+          subscribed = true;
         }
 
-        else if (
-          message.ev ===
-          "A"
+        if (
+          message.status === "error" ||
+          message.status === "auth_failed" ||
+          message.status === "max_connections"
         ) {
-          onSecondAggregate(
-            message
+          subscribed = false;
+        }
+      } else if (message.ev === "A") {
+        subscribed = true;
+
+        try {
+          onSecondAggregate(message);
+        } catch (error) {
+          console.error(
+            "[AGGREGATE]",
+            error.message
           );
         }
       }
     }
-  );
+  });
 
-  ws.on(
-    "error",
-    error => {
-      console.error(
-        "[WS] error",
-        error.message
-      );
-    }
-  );
+  socket.on("error", error => {
+    console.error("[WS]", error.message);
+  });
 
-  ws.on(
-    "close",
-    () => {
-      console.log(
-        "[WS] closed"
-      );
+  socket.on("close", () => {
+    if (ws !== socket) return;
 
-      ws = null;
+    console.log("[WS] closed");
 
-      scheduleReconnect();
-    }
-  );
+    ws = null;
+    authenticated = false;
+    subscribed = false;
+
+    // Avoid using incomplete candles after
+    // a connection interruption.
+    currentBars.clear();
+    barHistory.clear();
+    stochBars.clear();
+    stochHistory.clear();
+    stochValues.clear();
+
+    scheduleReconnect();
+  });
 }
 
 // ============================================================
 // HTTP HEALTH ENDPOINT
 // ============================================================
 
-http
-  .createServer(
-    (req, res) => {
-      res.setHeader(
-        "content-type",
-        "application/json"
-      );
-
-      if (
-        req.url ===
-        "/health"
-      ) {
-        const leaders =
-          [
-            ...top50Info.values()
-          ]
-            .sort(
-              (a, b) =>
-                a.rank -
-                b.rank
-            )
-            .map(
-              x => ({
-                rank:
-                  x.rank,
-
-                ticker:
-                  x.ticker,
-
-                price:
-                  Number(
-                    x.price.toFixed(
-                      4
-                    )
-                  ),
-
-                pct:
-                  Number(
-                    x.pct.toFixed(
-                      2
-                    )
-                  ),
-
-                dayVolume:
-                  Math.round(
-                    x.dayVolume
-                  ),
-              })
-            );
-
-        res.end(
-          JSON.stringify(
-            {
-              ok: true,
-
-              scanner:
-                "TOP50_30SEC_SIMPLE",
-
-              previousCloseDate,
-
-              websocket:
-                ws?.readyState ===
-                WebSocket.OPEN
-                  ? "open"
-                  : "closed",
-
-              eligibleStocks:
-                eligible.size,
-
-              previousCloseTickers:
-                previousClose.size,
-
-              liveStocksSeen:
-                liveMarket.size,
-
-              top50Count:
-                top50.size,
-
-              config: {
-                TOP_GAINERS_LIMIT,
-
-                PRICE_MIN,
-
-                PRICE_MAX,
-
-                MIN_TRIGGER_VOLUME,
-
-                VOLUME_MULTIPLIER,
-
-                REQUIRE_HIGHER_CLOSE,
-
-                SCAN_START_HOUR_PT,
-
-                SCAN_END_HOUR_PT,
-
-                ALERT_COOLDOWN_SEC,
-
-                RANK_REFRESH_MS,
-              },
-
-              top50:
-                leaders,
-            },
-            null,
-            2
-          )
-        );
-
-        return;
-      }
-
-      res.statusCode =
-        404;
-
-      res.end(
-        JSON.stringify({
-          error:
-            "not found",
-        })
-      );
-    }
-  )
-  .listen(
-    PORT,
-    "0.0.0.0",
-    () => {
-      console.log(
-        `[HTTP] ${PORT}`
-      );
-    }
+const server = http.createServer((req, res) => {
+  res.setHeader(
+    "content-type",
+    "application/json"
   );
+
+  const path = req.url.split("?")[0];
+
+  if (path === "/" || path === "/health") {
+    const leaders = [...top50Info.values()]
+      .map(x => ({
+        rank: x.rank,
+        ticker: x.ticker,
+        price: Number(x.price.toFixed(4)),
+        pct: Number(x.pct.toFixed(2)),
+        dayVolume: Math.round(x.dayVolume),
+
+        stochastic:
+          stochValues.get(x.ticker)?.slice(-1)[0]
+          || null,
+
+        vwap: getVWAP(x.ticker)
+      }));
+
+    res.end(
+      JSON.stringify({
+        ok: ready,
+
+        scanner:
+          "TOP50_VOLUME_STOCHASTIC_V6",
+
+        sessionDate,
+        previousCloseDate,
+
+        websocket:
+          ws?.readyState === WebSocket.OPEN
+            ? "open"
+            : "closed",
+
+        authenticated,
+        subscribed,
+
+        lastDataAt:
+          lastDataAt
+            ? new Date(lastDataAt).toISOString()
+            : null,
+
+        secondsSinceData:
+          lastDataAt
+            ? Math.round(
+                (Date.now() - lastDataAt) / 1000
+              )
+            : null,
+
+        eligibleStocks: eligible.size,
+
+        previousCloseTickers:
+          previousClose.size,
+
+        liveStocksSeen:
+          liveMarket.size,
+
+        top50Count:
+          top50.size,
+
+        stochasticHistoryTickers:
+          stochHistory.size,
+
+        stochasticReadyTickers:
+          [...stochValues.values()]
+            .filter(x => x.length >= 3)
+            .length,
+
+        alerts: {
+          volume: volumeAlertCount,
+          stochastic: stochAlertCount,
+          combined: combinedAlertCount,
+          telegramSuccess,
+          telegramErrors
+        },
+
+        config: {
+          TOP_GAINERS_LIMIT,
+          PRICE_MIN,
+          PRICE_MAX,
+
+          MIN_TRIGGER_VOLUME,
+          VOLUME_MULTIPLIER,
+          REQUIRE_HIGHER_CLOSE,
+
+          SCAN_START_HOUR_PT,
+          SCAN_END_HOUR_PT,
+
+          ALERT_COOLDOWN_SEC,
+          RANK_REFRESH_MS,
+          TOP50_LOG_MS,
+
+          STOCH_ENABLED,
+          STOCH_TIMEFRAME_SEC,
+          STOCH_K_LENGTH,
+          STOCH_K_SMOOTH,
+          STOCH_D_LENGTH,
+          STOCH_OVERSOLD,
+          STOCH_MIN_CURL,
+
+          STOCH_REQUIRE_CROSSOVER,
+          STOCH_REQUIRE_ABOVE_VWAP,
+          STOCH_REQUIRE_GREEN,
+          STOCH_REQUIRE_VOLUME_SPIKE,
+
+          STOCH_MIN_VOLUME,
+          STOCH_START_HOUR_PT,
+          STOCH_END_HOUR_PT,
+          STOCH_COOLDOWN_SEC,
+
+          COMBINED_ALERT_ENABLED,
+          COMBINED_WINDOW_SEC
+        },
+
+        top50: leaders
+      }, null, 2)
+    );
+
+    return;
+  }
+
+  res.statusCode = 404;
+
+  res.end(
+    JSON.stringify({
+      error: "not found"
+    })
+  );
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`[HTTP] ${PORT}`);
+});
+
+// ============================================================
+// GRACEFUL SHUTDOWN
+// ============================================================
+
+function shutdown() {
+  stopping = true;
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+  }
+
+  if (ws) {
+    ws.close();
+  }
+
+  server.close(() => process.exit(0));
+
+  setTimeout(
+    () => process.exit(0),
+    3000
+  ).unref();
+}
+
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
 
 // ============================================================
 // START
@@ -1325,7 +1825,7 @@ async function start() {
   );
 
   console.log(
-    "TOP-50 / 30-SECOND VOLUME SCANNER"
+    "TOP-50 VOLUME + STOCHASTIC SCANNER V6"
   );
 
   console.log(
@@ -1341,7 +1841,7 @@ async function start() {
   );
 
   console.log(
-    `Minimum 30s volume: ${MIN_TRIGGER_VOLUME.toLocaleString()}`
+    `Minimum 30s volume: ${MIN_TRIGGER_VOLUME}`
   );
 
   console.log(
@@ -1349,15 +1849,32 @@ async function start() {
   );
 
   console.log(
-    `Require green candle: true`
+    `Volume hours: ${SCAN_START_HOUR_PT}-${SCAN_END_HOUR_PT} PT`
   );
 
   console.log(
-    `Require higher close: ${REQUIRE_HIGHER_CLOSE}`
+    `Stochastic enabled: ${STOCH_ENABLED}`
   );
 
   console.log(
-    `Hours: ${SCAN_START_HOUR_PT}:00 - ${SCAN_END_HOUR_PT}:00 PT`
+    `Stochastic timeframe: ${STOCH_TIMEFRAME_SEC}s`
+  );
+
+  console.log(
+    `Stochastic settings: ${STOCH_K_LENGTH},` +
+    `${STOCH_K_SMOOTH},${STOCH_D_LENGTH}`
+  );
+
+  console.log(
+    `Oversold: ${STOCH_OVERSOLD}`
+  );
+
+  console.log(
+    `Minimum curl: ${STOCH_MIN_CURL}`
+  );
+
+  console.log(
+    `Stochastic hours: ${STOCH_START_HOUR_PT}-${STOCH_END_HOUR_PT} PT`
   );
 
   console.log(
@@ -1365,21 +1882,39 @@ async function start() {
   );
 
   await loadTickerTypeBlacklist();
-
   await loadEligibleStocks();
-
   await loadPreviousCloses();
 
+  sessionDate = pacificDate();
+  ready = true;
+
   connectWebSocket();
+
+  setInterval(
+    rebuildTop50,
+    RANK_REFRESH_MS
+  );
+
+  setInterval(
+    flushCompletedBars,
+    500
+  );
+
+  setInterval(() => {
+    refreshDailySession().catch(error => {
+      console.error(
+        "[SESSION]",
+        error.message
+      );
+    });
+  }, 30000);
 }
 
-start().catch(
-  error => {
-    console.error(
-      "[FATAL]",
-      error.message
-    );
+start().catch(error => {
+  console.error(
+    "[FATAL]",
+    error.message
+  );
 
-    process.exit(1);
-  }
-);
+  process.exit(1);
+});
