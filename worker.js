@@ -17,6 +17,7 @@ const C = {
     STOCH_ENABLED: bool('STOCH_ENABLED', true), STOCH_TOP_LIMIT: num('STOCH_TOP_LIMIT', 20), STOCH_TIMEFRAME_SEC: 60,
     STOCH_RSI_LENGTH: num('STOCH_RSI_LENGTH', 14), STOCH_K_LENGTH: num('STOCH_K_LENGTH', 14), STOCH_K_SMOOTH: num('STOCH_K_SMOOTH', 3), STOCH_D_LENGTH: num('STOCH_D_LENGTH', 3),
     STOCH_OVERSOLD: num('STOCH_OVERSOLD', 20), STOCH_MIN_CURL: num('STOCH_MIN_CURL', 2), STOCH_EMA_LENGTH: num('STOCH_EMA_LENGTH', 20), STOCH_TREND_LOOKBACK: num('STOCH_TREND_LOOKBACK', 3),
+    STOCH_MIN_VOLUME: num('STOCH_MIN_VOLUME', 0),
     STOCH_REQUIRE_CROSSOVER: bool('STOCH_REQUIRE_CROSSOVER', false), STOCH_REQUIRE_GREEN: bool('STOCH_REQUIRE_GREEN', false), STOCH_REQUIRE_ABOVE_VWAP: bool('STOCH_REQUIRE_ABOVE_VWAP', false),
     STOCH_START_HOUR_PT: num('STOCH_START_HOUR_PT', 0), STOCH_END_HOUR_PT: num('STOCH_END_HOUR_PT', 24), STOCH_COOLDOWN_SEC: num('STOCH_COOLDOWN_SEC', 180), STOCH_LOG: bool('STOCH_LOG', true),
     COMBINED_ALERT_ENABLED: bool('COMBINED_ALERT_ENABLED', true), COMBINED_WINDOW_SEC: num('COMBINED_WINDOW_SEC', 90), BAR_GRACE_MS: num('BAR_GRACE_MS', 1500), STOCH_BACKFILL: bool('STOCH_BACKFILL', true)
@@ -24,6 +25,8 @@ const C = {
 for (const k of ['TOP_GAINERS_LIMIT', 'STOCH_TOP_LIMIT', 'STOCH_RSI_LENGTH', 'STOCH_K_LENGTH', 'STOCH_K_SMOOTH', 'STOCH_D_LENGTH', 'STOCH_EMA_LENGTH', 'STOCH_TREND_LOOKBACK'])
     if (!Number.isInteger(C[k]) || C[k] < 1)
         throw Error('Invalid ' + k);
+if (C.STOCH_MIN_VOLUME < 0)
+    throw Error('Invalid STOCH_MIN_VOLUME');
 const KEY = E.MASSIVE_API_KEY || E.POLYGON_API_KEY;
 const PORT = num('PORT', 8080), WS = E.MASSIVE_WS_URL || 'wss://socket.massive.com/stocks';
 const token = E.TELEGRAM_BOT_TOKEN, chat = E.TELEGRAM_CHAT_ID;
@@ -363,9 +366,10 @@ function complete60(t, b) {
     }
     const curl = z.k - p.k, bottom = p.k <= C.STOCH_OVERSOLD && p.k <= o.k && curl >= C.STOCH_MIN_CURL, trend = b.close > z.ema && z.ema > old.ema, cross = p.k <= p.d && z.k > z.d, consecutive = b.start - p.start === 60000 && p.start - o.start === 60000;
     const vw = vwap.get(t), above = vw && b.close > vw.pv / vw.volume;
+    const minVolPass = Number.isFinite(b.volume) && b.volume >= C.STOCH_MIN_VOLUME;
     if (C.STOCH_LOG)
-        console.log(`[STOCH20] #${x.rank} ${t} K=${z.k.toFixed(2)} D=${z.d.toFixed(2)} curl=${curl.toFixed(2)} bottom=${bottom} trend=${trend} cross=${cross} consecutive=${consecutive}`);
-    if (!active(b.start, C.STOCH_START_HOUR_PT, C.STOCH_END_HOUR_PT) || !bottom || !trend || !consecutive || b.close < C.PRICE_MIN || b.close > C.PRICE_MAX || C.STOCH_REQUIRE_CROSSOVER && !cross || C.STOCH_REQUIRE_GREEN && b.close <= b.open || C.STOCH_REQUIRE_ABOVE_VWAP && !above)
+        console.log(`[STOCH20] #${x.rank} ${t} K=${z.k.toFixed(2)} D=${z.d.toFixed(2)} curl=${curl.toFixed(2)} bottom=${bottom} trend=${trend} cross=${cross} consecutive=${consecutive} V=${b.volume} minVol=${C.STOCH_MIN_VOLUME} minVolPass=${minVolPass}`);
+    if (!active(b.start, C.STOCH_START_HOUR_PT, C.STOCH_END_HOUR_PT) || !bottom || !trend || !consecutive || !minVolPass || b.close < C.PRICE_MIN || b.close > C.PRICE_MAX || C.STOCH_REQUIRE_CROSSOVER && !cross || C.STOCH_REQUIRE_GREEN && b.close <= b.open || C.STOCH_REQUIRE_ABOVE_VWAP && !above)
         return;
     lastStoch.set(t, {
         time: b.start + 60000, k: z.k, d: z.d
@@ -373,7 +377,7 @@ function complete60(t, b) {
     if (Date.now() - (cooldownS.get(t) || 0) >= C.STOCH_COOLDOWN_SEC * 1000) {
         cooldownS.set(t, Date.now());
         counts.stochastic++;
-        send(`🟢 TOP-${C.STOCH_TOP_LIMIT} STOCH RSI BOTTOM CURL\n${t} | Rank #${x.rank}\nPrice: $${b.close.toFixed(2)}\nDay: +${x.pct.toFixed(2)}%\n1-minute Stoch RSI (${C.STOCH_RSI_LENGTH}, ${C.STOCH_K_LENGTH}, ${C.STOCH_K_SMOOTH}, ${C.STOCH_D_LENGTH})\nK: ${p.k.toFixed(2)} → ${z.k.toFixed(2)}\nD: ${z.d.toFixed(2)}\nCurl: +${curl.toFixed(2)}\nTrend: Above rising EMA ${C.STOCH_EMA_LENGTH}\nVolume spike: Not required\n${label(b.start + 60000)}`, 'STOCH_ALERT');
+        send(`🟢 TOP-${C.STOCH_TOP_LIMIT} STOCH RSI BOTTOM CURL\n${t} | Rank #${x.rank}\nPrice: $${b.close.toFixed(2)}\nDay: +${x.pct.toFixed(2)}%\n1-minute Stoch RSI (${C.STOCH_RSI_LENGTH}, ${C.STOCH_K_LENGTH}, ${C.STOCH_K_SMOOTH}, ${C.STOCH_D_LENGTH})\nK: ${p.k.toFixed(2)} → ${z.k.toFixed(2)}\nD: ${z.d.toFixed(2)}\nCurl: +${curl.toFixed(2)}\nTrend: Above rising EMA ${C.STOCH_EMA_LENGTH}\n1-minute volume: ${b.volume.toLocaleString()} shares\nMinimum volume: ${C.STOCH_MIN_VOLUME.toLocaleString()} shares\nVolume spike: Not required\n${label(b.start + 60000)}`, 'STOCH_ALERT');
     }
     combined(t);
 }
@@ -470,7 +474,7 @@ const server = http.createServer((req, res) => {
         return res.end('{}');
     }
     res.end(JSON.stringify({
-        ok: ready, scanner: 'QUANTUM_V8_24H_STOCH_RSI', sessionDate: session, previousCloseDate, websocket: socket?.readyState === WebSocket.OPEN ? 'open' : 'closed', authenticated, subscribed, secondsSinceData: lastDataAt ? Math.round((Date.now() - lastDataAt) / 1000) : null, eligibleStocks: eligible.size, liveStocksSeen: live.size, top50Count: Math.min(leaders.size, C.TOP_GAINERS_LIMIT), stochasticReadyTickers: [...leaders.values()].filter(x => x.rank <= C.STOCH_TOP_LIMIT && Number.isFinite(readings.get(x.ticker)?.d)).length, alertWindows: {
+        ok: ready, scanner: 'QUANTUM_V8_1_24H_STOCH_RSI', sessionDate: session, previousCloseDate, websocket: socket?.readyState === WebSocket.OPEN ? 'open' : 'closed', authenticated, subscribed, secondsSinceData: lastDataAt ? Math.round((Date.now() - lastDataAt) / 1000) : null, eligibleStocks: eligible.size, liveStocksSeen: live.size, top50Count: Math.min(leaders.size, C.TOP_GAINERS_LIMIT), stochasticReadyTickers: [...leaders.values()].filter(x => x.rank <= C.STOCH_TOP_LIMIT && Number.isFinite(readings.get(x.ticker)?.d)).length, alertWindows: {
             volume: active(Date.now(), C.SCAN_START_HOUR_PT, C.SCAN_END_HOUR_PT), stochastic: active(Date.now(), C.STOCH_START_HOUR_PT, C.STOCH_END_HOUR_PT)
         }, alerts: counts, config: C, top50: [...leaders.values()].map(x => ({
             ...x, stochastic: readings.get(x.ticker) || null, historyBars: hist60.get(x.ticker)?.length || 0, backfilled: backfilled.has(x.ticker)
@@ -481,7 +485,7 @@ async function start() {
     if (!KEY)
         throw Error('Missing MASSIVE_API_KEY');
     server.listen(PORT, '0.0.0.0');
-    console.log('[START] QUANTUM V8', C);
+    console.log('[START] QUANTUM V8.1', C);
     await refresh();
     connect();
     setInterval(rank, C.RANK_REFRESH_MS);
